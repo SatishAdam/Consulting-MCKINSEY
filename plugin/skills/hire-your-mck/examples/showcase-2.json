@@ -139,7 +139,9 @@
       "message_type": "time-series",
       "lead_message": {
         "text": "Mid-market growth comes from more shippers, and each one ships more value",
-        "highlights": [],
+        "highlights": [
+          "2025"
+        ],
         "clauses": 2
       },
       "layout": {

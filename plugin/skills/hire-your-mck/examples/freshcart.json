@@ -234,7 +234,10 @@
             "data_ref": "grm2"
           }
         ],
-        "clauses": 1
+        "clauses": 1,
+        "highlights": [
+          "Private label"
+        ]
       },
       "message_type": "item",
       "archetype": "multi-chart-panel",
@@ -255,18 +258,18 @@
               "kind": "chart",
               "chart_type": "column",
               "categories": [
-                "Private label",
-                "National brands"
+                "National brands",
+                "Private label"
               ],
               "series": [
                 {
                   "name": "Gross margin",
                   "points": [
                     {
-                      "data_ref": "mg2a"
+                      "data_ref": "mg2b"
                     },
                     {
-                      "data_ref": "mg2b"
+                      "data_ref": "mg2a"
                     }
                   ]
                 }
@@ -275,7 +278,10 @@
               "highlight": [
                 "Private label"
               ],
-              "value_format": "0%"
+              "value_format": "0%",
+              "compare": [
+                "National brands"
+              ]
             }
           },
           {
@@ -288,18 +294,18 @@
               "kind": "chart",
               "chart_type": "column",
               "categories": [
-                "Private label",
-                "National brands"
+                "National brands",
+                "Private label"
               ],
               "series": [
                 {
                   "name": "Sales CAGR 2022–25",
                   "points": [
                     {
-                      "data_ref": "gr2a"
+                      "data_ref": "gr2b"
                     },
                     {
-                      "data_ref": "gr2b"
+                      "data_ref": "gr2a"
                     }
                   ]
                 }
@@ -308,7 +314,10 @@
               "highlight": [
                 "Private label"
               ],
-              "value_format": "0%"
+              "value_format": "0%",
+              "compare": [
+                "National brands"
+              ]
             }
           }
         ]
@@ -554,6 +563,9 @@
             "category": "Dairy",
             "n": 2
           }
+        ],
+        "compare": [
+          "Dairy"
         ]
       },
       "footnotes": [

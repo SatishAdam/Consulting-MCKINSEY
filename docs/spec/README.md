@@ -106,7 +106,20 @@
 | schema | JSON Schema 유효성 | fail |
 | **B-04** | 모든 exec item에 근거 장표가 있다. 모든 본문 장표가 정확히 1개의 exec item에 속한다 | fail |
 | A-01 | 제목 속 숫자가 `numbers[]`에 선언됐고, 그 data_ref가 본문이나 사이드바에 실제로 있다 | fail / warn |
-| A-02 | 제목의 highlights = 차트의 highlight | fail |
+| A-02 | 제목의 highlights = 차트의 highlight. 패널 차트의 highlight도 제목의 highlights에 있어야 한다 | fail |
+| A-02 | 막대의 절반 넘게 강조됨 | warn |
+| A-02 | `compare`(비교 상대, 남색)가 차트에 없는 이름이거나 highlight와 겹침 | fail |
+| A-02 | `focus`가 단일 계열 세로 막대·폭포 차트가 아니거나, 강조 막대가 떨어져 있거나, 이을 옆 패널이 없음 | fail |
+| A-02 | `gap`이 막대 2개짜리 단일 계열 차트가 아니거나 highlight와 함께 쓰임 | fail |
+| A-02 | 막대 2개 중 왼쪽이 highlight | warn |
+| A-02 | 누적 막대에서 강조한 층과 제목의 숫자가 있는 층이 다름 | warn |
+| A-02 | 강조한 성장률 화살표(`growth`)의 숫자가 제목에 없거나, 파란 막대와 함께 쓰이거나, 화살표 두 개가 모두 강조됨 | fail |
+| A-02 | 제목의 숫자가 성장률 화살표에 있는데 강조하지 않음 | warn |
+| D5 | `growth` 값이 차트의 첫 값과 끝 값으로 다시 계산한 성장률과 0.5%p 넘게 다름. 0 이하인 값에서 계산함 | fail |
+| schema+ | `growth`를 그릴 수 없는 차트이거나, 겹치는 화살표이거나, `benchmark`·`focus`·`marks`·`outline`·`gap`과 함께 쓰임 | fail |
+| schema+ | `forecast_from`이 차트의 구간 이름이 아니거나 첫 구간임 | fail |
+| A-06 | 마지막 구간들의 이름이 전망(2026F, 2027E)인데 `forecast_from`이 없음 | warn |
+| B-05 | 패널 `delta`가 차트의 `gap`이나 `growth`와 같은 숫자 | fail |
 | A-03 | 제목 25단어 초과는 fail, 21단어 초과는 warn | fail / warn |
 | A-04 | count_word = 본문 요소 수 | fail |
 | A-05 | 절이 2개인 제목인데 split_2나 panels가 아니다 | warn |
@@ -119,11 +132,13 @@
 | **B-05** | 사이드바·콜아웃의 숫자가 본문에 이미 있다(같은 정보 반복) | fail |
 | **B-06** | 사이드바·콜아웃의 숫자가 본문 값에서 계산된 것이 아니다(다른 주제를 끼워 넣음) | warn |
 | **B-05** | 사이드바·콜아웃 숫자가 본문 값의 단순 합·차·나머지 / key_takeaways가 Exec Summary와 겹침 | warn |
-| **B-08** | `calc` 재계산 값 불일치, estimate인데 `calc`·`assumptions` 없음, 추정치를 근거(`basis`, `equation`, 행 `basis`) 없이 보여줌 | fail |
+| **B-08** | `calc` 재계산 값 불일치, estimate인데 `calc`·`assumptions` 없음, 추정치를 근거(`basis_line`, `basis`, `equation`, 행 `basis`) 없이 보여줌, `basis_line`에 계산이 없음 | fail |
 | **B-08** | 추정처럼 보이는 계산값에 `estimate` 표시 없음, derived인데 `calc` 없음 | warn |
 | **B-10** | 레버 숫자에 열 제목(`headers`) 없음, 단위가 섞였는데 `metric` 없음 | fail |
-| **B-13** | `equation` 본문이 입력 2개(연산 한 번)이거나 +·−만 씀 / `model` 드라이버가 결과 `calc`에 없음, 값이 `range` 밖, 범위 있는 드라이버 2개 미만 | fail |
-| **B-13** | 부록이 있는 덱에서 입력 3개 이상인 추정치에 `estimate-model` 장표 없음 / 본문에 `equation` 장표 2장 이상 | warn |
+| **B-13** | `equation` 본문이 입력 2개(연산 한 번)이거나 +·−만 씀 / `model` 드라이버가 결과 `calc`에 없음, 값이 `range` 밖, 범위 있는 드라이버 2개 미만, `threshold` 단위가 결과와 다름, 범위에 `kind`·`basis` 없음, compile 모드의 가정 범위 | fail |
+| **B-13** | 부록이 있는 덱에서 입력 3개 이상인 추정치에 `estimate-model` 장표 없음 / 본문에 `equation` 장표 2장 이상 / 제목이 결과를 비교하는 `equation` 장표 / 제목에 한도가 있는데 `threshold` 없는 `model` / 행 절반 이상이 산식인 표 / `evidence` 범위 끝값이 출처 숫자와 안 맞음, 출처의 상한·하한을 넘는 범위 | warn |
+| **A-13** | 10장 이상 덱에서 표가 4분의 1을 넘음 / 연도가 열인 표, 한 지표의 두 상태를 나란히 둔 표 / 계산식 띠(`basis`)가 5분의 1을 넘음 | warn |
+| B-05 | `basis` 띠나 `basis_line`이 폭포 차트의 막대를 되풀이함(둘을 한 장표에 같이 쓰면 fail) | warn / fail |
 | units | 숫자 뒤 "points" (→ 문장은 percentage points, 라벨은 pp) | fail |
 | units | 문장 속 "pp", "Nx", "vs." | warn |
 | A-12 | 글자 수(본문 450자, 차트·도식 300자 미만 / 1,300자 초과), 박스 불렛 3개 미만, KPI drivers 없음, 한 결론 장치가 40% 초과 또는 3장 연속 | warn |

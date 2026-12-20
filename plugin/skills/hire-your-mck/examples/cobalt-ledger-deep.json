@@ -1306,7 +1306,10 @@
         "highlight": [
           "Does not apply to us"
         ],
-        "value_format": "0%"
+        "value_format": "0%",
+        "compare": [
+          "Too expensive"
+        ]
       },
       "footnotes": [
         "Firms could choose more than one reason; shown are the six most-cited reasons other than \"Other\""
@@ -1320,7 +1323,11 @@
       "status": "filled",
       "lead_message": {
         "text": "Our package must be built in and checkable: adopters cannot find tools that fit, and users doubt accuracy",
-        "clauses": 2
+        "clauses": 2,
+        "highlights": [
+          "Finding tools that fit",
+          "Accuracy"
+        ]
       },
       "message_type": "item",
       "archetype": "multi-chart-panel",
@@ -2026,7 +2033,10 @@
         "highlight": [
           "2026"
         ],
-        "value_format": "$0"
+        "value_format": "$0",
+        "compare": [
+          "2022"
+        ]
       }
     },
     {
@@ -2049,56 +2059,101 @@
             "text": "9 months",
             "data_ref": "pb"
           }
+        ],
+        "highlights": [
+          "$5.00"
         ]
       },
       "message_type": "component",
-      "archetype": "calculation-bridge",
-      "unit_line": "**Payback of the AI package**, months, 2027 plan, team estimate",
+      "archetype": "column-time-series",
+      "unit_line": "**Payback of the AI package**, months, by monthly price uplift per customer, 2027 plan, team estimate",
       "body": {
-        "kind": "equation",
+        "kind": "chart",
+        "chart_type": "column",
+        "categories": [
+          "$7.00",
+          "$5.00",
+          "$4.00",
+          "$3.00",
+          "$2.50",
+          "$2.00"
+        ],
+        "series": [
+          {
+            "name": "Payback, months",
+            "points": [
+              {
+                "data_ref": "pb7"
+              },
+              {
+                "data_ref": "pb"
+              },
+              {
+                "data_ref": "pb4"
+              },
+              {
+                "data_ref": "pb3"
+              },
+              {
+                "data_ref": "pb25"
+              },
+              {
+                "data_ref": "pb2"
+              }
+            ]
+          }
+        ],
+        "sort": "none",
+        "highlight": [
+          "$5.00"
+        ],
+        "benchmark": {
+          "label": "Payback test",
+          "point": {
+            "data_ref": "t24"
+          }
+        },
+        "value_format": "0.0",
+        "focus": {
+          "note": "**Our planned uplift** passes the test by a wide margin"
+        }
+      },
+      "basis": {
+        "header": "How we estimated it",
         "terms": [
           {
             "point": {
-              "data_ref": "team"
-            },
-            "caption": "engineers for the 12-month build (assumption)"
-          },
-          {
-            "op": "×",
-            "point": {
-              "data_ref": "lce"
-            },
-            "caption": "loaded cost per engineer-year (BLS median wage)"
-          },
-          {
-            "op": "=",
-            "point": {
               "data_ref": "launch"
             },
-            "caption": "to build the AI package (4b)"
+            "caption": "build: 20 engineers, 12 months"
           },
           {
             "op": "÷",
             "point": {
               "data_ref": "net"
             },
-            "caption": "gained a month: $5 uplift across 100,000 customers, less AI costs"
+            "caption": "gained a month at $5, after AI costs"
           },
           {
             "op": "=",
             "point": {
               "data_ref": "pb"
             },
-            "caption": "months to pay back; no churn gain counted, since no platform shows one (4c)"
+            "caption": "months to pay back"
           }
-        ],
-        "assumptions_header": "The estimate counts only the price uplift",
-        "assumptions": [
-          "Every paying customer moves to the higher price at renewal",
-          "The team cost uses the BLS median wage, loaded to total compensation",
-          "Design and marketing costs are left out; each extra $0.4M adds about a month",
-          "Lower churn is not counted (4c); it would only shorten the payback"
         ]
+      },
+      "layout": {
+        "variant": "takeaway_sidebar",
+        "sidebar": {
+          "kind": "bullets",
+          "header": "The uplift can halve before the package fails the test",
+          "bullets": [
+            "**Only the price uplift counts:** lower churn would shorten the payback, but no platform shows one (4c)",
+            "**Who pays:** every paying customer moves to the higher price at renewal",
+            "**Left out:** design and marketing costs; each extra $0.4M adds about a month"
+          ]
+        }
       }
     },
     {
@@ -2264,7 +2319,10 @@
         "highlight": [
           "AI running cost"
         ],
-        "value_format": "0.0"
+        "value_format": "0.0",
+        "compare": [
+          "Plan price uplift"
+        ]
       },
       "basis": {
         "header": "How we estimated it",
@@ -3543,7 +3601,13 @@
             "data_ref": "pb"
           },
           "label": "Payback, months",
-          "formula": "build cost ÷ monthly gain after AI costs"
+          "formula": "build cost ÷ monthly gain after AI costs",
+          "threshold": {
+            "point": {
+              "data_ref": "t24"
+            },
+            "label": "Payback test"
+          }
         },
         "sensitivity_header": "Payback, months, at each driver's low and high"
       }
@@ -3555,7 +3619,7 @@
       "status": "filled",
       "lead_message": {
         "prefix": "BACKUP:",
-        "text": "Assistant usage drives the AI cost; even at double usage it stays under a third of the uplift"
+        "text": "Assistant usage drives the AI cost; doubling it takes the cost from about a sixth to a third of the uplift"
       },
       "message_type": "item",
       "archetype": "estimate-model",
@@ -4490,7 +4554,8 @@
       "range": {
         "low": 15,
         "high": 30,
-        "basis": "assumption: a lean team to a full squad"
+        "kind": "assumption",
+        "basis": "a lean team to a full squad"
       }
     },
     {
@@ -4504,7 +4569,8 @@
       "range": {
         "low": 9,
         "high": 18,
-        "basis": "assumption: fast build to a 50% overrun"
+        "kind": "assumption",
+        "basis": "fast build to a 50% overrun"
       }
     },
     {
@@ -4518,6 +4584,7 @@
       "range": {
         "low": 80000,
         "high": 120000,
+        "kind": "assumption",
         "basis": "±20% of the planning base"
       }
     },
@@ -4532,6 +4599,7 @@
       "range": {
         "low": 3,
         "high": 7,
+        "kind": "evidence",
         "basis": "peer AI add-on prices (4a)"
       }
     },
@@ -4627,6 +4695,7 @@
       "range": {
         "low": 1,
         "high": 4,
+        "kind": "assumption",
         "basis": "half to double today's list price"
       }
     },
@@ -4659,6 +4728,7 @@
       "range": {
         "low": 1000,
         "high": 4000,
+        "kind": "assumption",
         "basis": "half to double the usage set in 4b"
       }
     },
@@ -4673,6 +4743,7 @@
       "range": {
         "low": 25,
         "high": 100,
+        "kind": "assumption",
         "basis": "half to double the usage set in 4b"
       }
     },
@@ -4687,6 +4758,7 @@
       "range": {
         "low": 2500,
         "high": 10000,
+        "kind": "assumption",
         "basis": "short to long questions with account context"
       }
     },
@@ -4770,6 +4842,7 @@
       "range": {
         "low": 5,
         "high": 20,
+        "kind": "assumption",
         "basis": "half to double the usage set in 4b"
       }
     },
@@ -4829,6 +4902,7 @@
       "range": {
         "low": 175,
         "high": 214,
+        "kind": "assumption",
         "basis": "±10%, wage spread across US metros"
       }
     },
@@ -4890,6 +4964,125 @@
       ],
       "formula": "launch cost ÷ monthly gain",
       "calc": "launch * 1000 / net",
+      "estimate": true,
+      "assumptions": [
+        "20 engineers for 12 months at the BLS median developer wage, loaded to total compensation (wages are 70% of it)",
+        "No other launch costs (design, marketing) are counted; they would add about a month per $0.4M",
+        "Every paying customer moves to the higher price at renewal; no churn gain is counted (4c)"
+      ]
+    },
+    {
+      "id": "t24",
+      "slide_id": "L4",
+      "label": "Payback test for new products",
+      "value": 24,
+      "unit": "months",
+      "period": "2027 plan",
+      "source_id": "u1"
+    },
+    {
+      "id": "pb7",
+      "slide_id": "L4",
+      "label": "Payback at an uplift of $7.00 a month",
+      "value": 6.3,
+      "unit": "months",
+      "period": "2027 plan",
+      "source_id": "s0",
+      "derived_from": [
+        "launch",
+        "cust",
+        "aic"
+      ],
+      "formula": "launch cost ÷ (customers × ($7.00 − monthly AI cost))",
+      "calc": "launch * 1000000 / (cust * (7 - aic / 12))",
+      "estimate": true,
+      "assumptions": [
+        "20 engineers for 12 months at the BLS median developer wage, loaded to total compensation (wages are 70% of it)",
+        "No other launch costs (design, marketing) are counted; they would add about a month per $0.4M",
+        "Every paying customer moves to the higher price at renewal; no churn gain is counted (4c)"
+      ]
+    },
+    {
+      "id": "pb4",
+      "slide_id": "L4",
+      "label": "Payback at an uplift of $4.00 a month",
+      "value": 12.4,
+      "unit": "months",
+      "period": "2027 plan",
+      "source_id": "s0",
+      "derived_from": [
+        "launch",
+        "cust",
+        "aic"
+      ],
+      "formula": "launch cost ÷ (customers × ($4.00 − monthly AI cost))",
+      "calc": "launch * 1000000 / (cust * (4 - aic / 12))",
+      "estimate": true,
+      "assumptions": [
+        "20 engineers for 12 months at the BLS median developer wage, loaded to total compensation (wages are 70% of it)",
+        "No other launch costs (design, marketing) are counted; they would add about a month per $0.4M",
+        "Every paying customer moves to the higher price at renewal; no churn gain is counted (4c)"
+      ]
+    },
+    {
+      "id": "pb3",
+      "slide_id": "L4",
+      "label": "Payback at an uplift of $3.00 a month",
+      "value": 18.1,
+      "unit": "months",
+      "period": "2027 plan",
+      "source_id": "s0",
+      "derived_from": [
+        "launch",
+        "cust",
+        "aic"
+      ],
+      "formula": "launch cost ÷ (customers × ($3.00 − monthly AI cost))",
+      "calc": "launch * 1000000 / (cust * (3 - aic / 12))",
+      "estimate": true,
+      "assumptions": [
+        "20 engineers for 12 months at the BLS median developer wage, loaded to total compensation (wages are 70% of it)",
+        "No other launch costs (design, marketing) are counted; they would add about a month per $0.4M",
+        "Every paying customer moves to the higher price at renewal; no churn gain is counted (4c)"
+      ]
+    },
+    {
+      "id": "pb25",
+      "slide_id": "L4",
+      "label": "Payback at an uplift of $2.50 a month",
+      "value": 23.7,
+      "unit": "months",
+      "period": "2027 plan",
+      "source_id": "s0",
+      "derived_from": [
+        "launch",
+        "cust",
+        "aic"
+      ],
+      "formula": "launch cost ÷ (customers × ($2.50 − monthly AI cost))",
+      "calc": "launch * 1000000 / (cust * (2.5 - aic / 12))",
+      "estimate": true,
+      "assumptions": [
+        "20 engineers for 12 months at the BLS median developer wage, loaded to total compensation (wages are 70% of it)",
+        "No other launch costs (design, marketing) are counted; they would add about a month per $0.4M",
+        "Every paying customer moves to the higher price at renewal; no churn gain is counted (4c)"
+      ]
+    },
+    {
+      "id": "pb2",
+      "slide_id": "L4",
+      "label": "Payback at an uplift of $2.00 a month",
+      "value": 34.0,
+      "unit": "months",
+      "period": "2027 plan",
+      "source_id": "s0",
+      "derived_from": [
+        "launch",
+        "cust",
+        "aic"
+      ],
+      "formula": "launch cost ÷ (customers × ($2.00 − monthly AI cost))",
+      "calc": "launch * 1000000 / (cust * (2 - aic / 12))",
       "estimate": true,
       "assumptions": [
         "20 engineers for 12 months at the BLS median developer wage, loaded to total compensation (wages are 70% of it)",

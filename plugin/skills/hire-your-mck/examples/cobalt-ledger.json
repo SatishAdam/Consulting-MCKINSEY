@@ -426,7 +426,10 @@
           "point": {
             "data_ref": "t202621"
           }
-        }
+        },
+        "compare": [
+          "250+"
+        ]
       },
       "footnotes": [
         "Census BTOS cycle 202621, reference period Sep 21 to Oct 4, 2026; employer firms only"
@@ -524,7 +527,10 @@
           "point": {
             "data_ref": "fall"
           }
-        }
+        },
+        "compare": [
+          "250+"
+        ]
       },
       "footnotes": [
         "Census BTOS 2026 AI supplement; reference period November 2025 to January 2026"
@@ -608,7 +614,10 @@
         "highlight": [
           "Does not apply to us"
         ],
-        "value_format": "0%"
+        "value_format": "0%",
+        "compare": [
+          "Too expensive"
+        ]
       },
       "footnotes": [
         "Firms could choose more than one reason; shown are the six most-cited reasons other than \"Other\""
@@ -621,7 +630,11 @@
       "status": "filled",
       "lead_message": {
         "text": "Our package must be built in and checkable: adopters cannot find tools that fit, and users doubt accuracy",
-        "clauses": 2
+        "clauses": 2,
+        "highlights": [
+          "Finding tools that fit",
+          "Accuracy"
+        ]
       },
       "message_type": "item",
       "archetype": "multi-chart-panel",

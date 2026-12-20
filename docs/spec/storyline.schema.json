@@ -475,6 +475,11 @@
             }
           }
         },
+        "basis_line": {
+          "type": "string",
+          "maxLength": 190,
+          "description": "How the estimates on this slide were built (B-08), as one small line under the exhibit: '(3.1% in the thinnest-staffed stores − 2.6% average) × $1,503M sales = $7.5M'. The default on a chart slide; use the basis strip only where the title's number is built on the slide."
+        },
         "basis": {
           "type": "object",
           "required": [
@@ -628,7 +633,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Items the title names; only these get the accent color (A-02)."
+          "description": "Items the title concludes about; only these get the accent color, in panels too (A-02)."
         },
         "count_word": {
           "type": [
@@ -810,7 +815,7 @@
                 "dark",
                 "rule"
               ],
-              "description": "Leave it out: the renderer rotates dark box, rule, accent bar and circled '!' in deck order, so neighbouring slides differ. Set it only to force one look on a slide."
+              "description": "Leave it out: the renderer rotates dark box, rule, accent bar and circled '!' in deck order, so neighbouring slides differ. Set it only to force one look on a slide. A sidebar linked to highlighted bars always gets the rule."
             },
             "style": {
               "enum": [
@@ -1014,7 +1019,7 @@
                   "comparator",
                   "forecast"
                 ],
-                "description": "primary | comparator | forecast. Not drawn differently yet; forecasts are labeled in the categories (e.g. 2027E)."
+                "description": "Not drawn. Use compare for the comparator and forecast_from for forecasts."
               }
             }
           },
@@ -1035,6 +1040,79 @@
             "type": "string"
           },
           "description": "Categories to accent; must match lead_message.highlights (A-02)."
+        },
+        "compare": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "description": "Second level of emphasis (gray < primary < accent): the category or series the title holds the highlight against, e.g. 'national brands'. Drawn in the primary colour. Leave it out when the title compares with nothing on the chart."
+        },
+        "focus": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "link": {
+              "const": "sidebar"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "description": "column and waterfall. note = a few words on the chart about the highlighted bars (**bold** takes the accent), when the sidebar does not take them up by name. When it does, a line to the sidebar is drawn by itself; link forces that line."
+        },
+        "gap": {
+          "$ref": "#/$defs/point",
+          "description": "column with two categories: the difference or ratio between them is the title's conclusion. Drawn between the bars in the accent; leave highlight out."
+        },
+        "growth": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "required": [
+              "from",
+              "to",
+              "point"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "point": {
+                "$ref": "#/$defs/point",
+                "description": "The rate, unit %, with calc: '(b25 / b21) ^ (1 / 4) - 1'."
+              },
+              "series": {
+                "type": "string",
+                "description": "stacked_column and line: the layer or line the rate belongs to."
+              },
+              "basis": {
+                "enum": [
+                  "annual",
+                  "total"
+                ],
+                "default": "annual"
+              },
+              "highlight": {
+                "type": "boolean",
+                "description": "Arrow in the accent: the title's conclusion is this rate."
+              }
+            }
+          },
+          "description": "Growth between two categories. Without series: an arrow over the columns (one, or two in a row). With series: a pill under the layer or line name."
+        },
+        "forecast_from": {
+          "type": "string",
+          "description": "column, stacked and line: the first forecast category. A dashed line parts Actual from Forecast; forecast bars are light with a dashed edge, forecast lines dashed. Lines whose actual points are the same data points fan out as scenarios."
         },
         "total": {
           "type": "object",
@@ -2179,8 +2257,15 @@
             "high"
           ],
           "additionalProperties": false,
-          "description": "Plausible low and high values of an input, for the sensitivity on an estimate-model slide (B-13). In the data point's unit and scale.",
+          "description": "Plausible low and high values of an input, for the sensitivity on an estimate-model slide (B-13). In the data point's unit and scale. Leave it out when the sources give no range and none is needed: the slide shows a dash.",
           "properties": {
+            "kind": {
+              "enum": [
+                "evidence",
+                "assumption"
+              ],
+              "description": "evidence: both ends come from the sources or other sourced data points. assumption: at least one end is ours; the slide marks it and prints the basis."
+            },
             "low": {
               "type": "number"
             },
@@ -2420,6 +2505,24 @@
             "formula": {
               "type": "string",
               "description": "The model in words: 'build cost ÷ monthly net gain'."
+            },
+            "threshold": {
+              "type": "object",
+              "required": [
+                "point",
+                "label"
+              ],
+              "additionalProperties": false,
+              "description": "The limit, floor or test the answer is held against, drawn as a line across the tornado so the reader sees which driver crosses it. Same unit as the result.",
+              "properties": {
+                "point": {
+                  "$ref": "#/$defs/point"
+                },
+                "label": {
+                  "type": "string",
+                  "description": "1–3 words: 'Cash floor', 'Payback test'; the value is added."
+                }
+              }
             }
           }
         },
@@ -3023,7 +3126,7 @@
             "highlight",
             "bubble"
           ],
-          "description": "choropleth: regions shaded in 4–6 steps of one hue. highlight: a few regions in 1–3 accent groups on grey. bubble: circles at region centres, area proportional to value."
+          "description": "choropleth: regions shaded in 4–6 steps of one hue. highlight: a few regions in 1–3 groups on grey, the first in the accent. bubble: circles at region centres, area proportional to value."
         },
         "extent": {
           "enum": [
@@ -3090,7 +3193,7 @@
               }
             }
           },
-          "description": "highlight: accent groups, shown in the legend."
+          "description": "highlight: groups shown in the legend; the first takes the accent."
         },
         "callouts": {
           "type": "array",
@@ -3211,7 +3314,7 @@
         "items"
       ],
       "additionalProperties": false,
-      "description": "Donuts (archetype donut): 1–4 equal-size rings, the share in accent from 12 o'clock clockwise, the rest grey, the value in the centre.",
+      "description": "Donuts (archetype donut): 1–4 equal-size rings, the share from 12 o'clock clockwise in the primary colour (accent when emphasised), the rest grey, the value in the centre.",
       "properties": {
         "kind": {
           "const": "donut"
@@ -3239,7 +3342,7 @@
               },
               "emphasis": {
                 "type": "boolean",
-                "description": "Ring in the primary colour instead of the accent."
+                "description": "The share the title names: ring in the accent instead of the primary colour."
               },
               "detail": {
                 "type": "array",
@@ -3921,6 +4024,11 @@
               "change": {
                 "$ref": "#/$defs/point",
                 "description": "The difference as its own data point (with calc), shown in the right column. Omit every change to drop the column."
+              },
+              "basis": {
+                "type": "string",
+                "maxLength": 70,
+                "description": "How the two values were estimated (B-08), in small text under the label."
               },
               "highlight": {
                 "type": "boolean"

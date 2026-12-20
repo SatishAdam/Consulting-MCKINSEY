@@ -10,6 +10,7 @@ Usage: python tools/build_release.py                 -> dist/pypi/ (package sour
 
 Then: cd dist/pypi && uv build && uv publish
 """
+import json
 import pathlib
 import re
 import shutil
@@ -18,7 +19,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NAME = "hire-your-mck"
 PKG = "hire_your_mck"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 DIST = ROOT / "dist"
 ALLOWED = {".md", ".txt", ".json", ".yaml", ".yml", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
 
@@ -183,6 +184,31 @@ def build_package(out=DIST / "pypi"):
     print(out)
 
 
+MAX_TEXT_KIB = 500  # directory limit for unverified organizations, everything except images (2026-12-18)
+DIRECTORY_EXAMPLES = ("freshcart.json", "cobalt-ledger-deep.json")  # the two that SKILL.md and deep-deck.md name
+
+
+def dense(o, indent=0, width=200):
+    """JSON with every object that fits on one line kept there: same data, about a third fewer bytes, short lines."""
+    flat = json.dumps(o, ensure_ascii=False)
+    if not o or not isinstance(o, (dict, list)) or indent + len(flat) <= width:
+        return flat
+    pad = " " * (indent + 1)
+    if isinstance(o, dict):
+        body = [f"{json.dumps(k, ensure_ascii=False)}: {dense(v, indent + 1, width)}" for k, v in o.items()]
+    else:
+        body = [dense(v, indent + 1, width) for v in o]
+    a, b = "{}" if isinstance(o, dict) else "[]"
+    return a + "\n" + ",\n".join(pad + x for x in body) + "\n" + " " * indent + b
+
+
+def copy_json(src, dst):
+    data = json.loads(src.read_text())
+    dst.write_text(dense(data) + "\n")
+    if json.dumps(json.loads(dst.read_text())) != json.dumps(data):  # key order included
+        sys.exit(f"{dst}: the compact copy differs from {src}")
+
+
 def build_directory(out=DIST / "directory"):
     out.mkdir(parents=True, exist_ok=True)
     for f in out.iterdir():
@@ -198,11 +224,10 @@ def build_directory(out=DIST / "directory"):
     (skill / "SKILL.md").write_text(substitute((ROOT / "skill/SKILL.src.md").read_text(), "SKILL.md"))
     for f in (ROOT / "skill/references").glob("*.md"):
         (skill / "references" / f.name).write_text(substitute(f.read_text(), f.name))
-    shutil.copy(ROOT / "docs/spec/storyline.schema.json", skill / "references" / "storyline.schema.json")
+    copy_json(ROOT / "docs/spec/storyline.schema.json", skill / "references" / "storyline.schema.json")
     shutil.copy(ROOT / "templates/themes.json", skill / "references" / "themes.json")
-    shutil.copy(ROOT / "docs/spec/examples/example-deck.json", skill / "examples" / "example-deck.json")
-    for f in (ROOT / "renderer/examples").glob("*.json"):
-        shutil.copy(f, skill / "examples" / f.name)
+    for name in DIRECTORY_EXAMPLES:  # the full set would break MAX_TEXT_KIB; it ships in the zip and on GitHub
+        copy_json(ROOT / "renderer/examples" / name, skill / "examples" / name)
     shutil.copy(ROOT / "LICENSE", out / "LICENSE")
     (out / ".gitignore").write_text(".DS_Store\n")
     # The directory reads the README at the plugin root (plugin/), so write it there and at the repo root
@@ -210,6 +235,7 @@ def build_directory(out=DIST / "directory"):
         readme.write_text(PLUGIN_README)
 
     bad = []
+    text_bytes = 0
     for f in out.rglob("*"):
         if not f.is_file() or ".git" in f.relative_to(out).parts[:1]:
             continue
@@ -217,6 +243,7 @@ def build_directory(out=DIST / "directory"):
         if (f.suffix.lower() not in ALLOWED and f.name not in ("LICENSE", ".gitignore")) or data.startswith(b"#!"):
             bad.append(str(f))
         elif f.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}:
+            text_bytes += len(data)
             try:
                 data.decode("utf-8")
             except UnicodeDecodeError:
@@ -225,7 +252,10 @@ def build_directory(out=DIST / "directory"):
                 bad.append(f"{f} (NUL byte)")
     if bad:
         sys.exit("not allowed in the directory:\n  " + "\n  ".join(bad))
-    print(out)
+    kib = text_bytes / 1024
+    if kib > MAX_TEXT_KIB:
+        sys.exit(f"{kib:.0f} KiB of text; the directory allows {MAX_TEXT_KIB} from unverified organizations")
+    print(out, f"({kib:.0f} KiB of text, limit {MAX_TEXT_KIB})")
 
 
 if __name__ == "__main__":

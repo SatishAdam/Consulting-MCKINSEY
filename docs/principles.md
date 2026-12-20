@@ -106,7 +106,8 @@
 > 엑셀에도 단순히 더하기만 한거로 보이는데, 이런거는 엑셀에는 정말 Assumption까지 상세히 해서 표기하고, 그 계산이 이해가 되도록 PPT에도 표기를 해야해
 
 - **EN:** Every estimate shows its basis. (1) If an input comes from a source, name the source on the slide. (2) If we estimated it, the formula is on the slide (number cards joined by operators, or a basis line under a sidebar row), and the source workbook has a Calculations sheet with every assumption written out and a live Excel formula, not a pasted value.
-- **spec:** data point에 `estimate: true`, `calc`(data point id로 쓴 수식), `assumptions[]`. 장표에는 `basis`(숫자 카드 줄), `equation` 본문, 또는 사이드바 행의 `basis`.
+- **(2026-12-20) 띠는 아껴 쓴다:** 본문 절반에 계산식 띠가 붙어 반복돼 보였다(33장 중 17장). 기본은 차트 아래 작은 글씨 한 줄(`basis_line`)이고, 숫자 카드 띠는 제목의 숫자가 그 장표에서 만들어질 때만 쓴다. 덱의 5분의 1까지이고, 넘으면 warn. 폭포 차트의 단계를 되풀이하는 띠도 warn.
+- **spec:** data point에 `estimate: true`, `calc`(data point id로 쓴 수식), `assumptions[]`. 장표에는 `basis_line`(작은 글씨 한 줄), `basis`(숫자 카드 줄), `equation` 본문, 또는 사이드바 행의 `basis`.
 - **QA:** `calc`를 다시 계산해 값과 다르면 fail. estimate인데 `calc`나 `assumptions`가 없으면 fail. 추정치가 보이는 장표에 근거가 없으면 fail. 추정처럼 보이는 계산값(project, uplift 등)에 표시가 없으면 warn.
 
 ### B-09 · 화살표는 인과·해석·결과에만 쓴다 (2026-11-06)
@@ -148,6 +149,10 @@
 - **EN (one in the storyline):** One equation slide in the storyline is enough: the estimate the decision rests on. Other estimates sit on their chart as a `basis` strip, or in the appendix.
 - **EN (model):** An estimate built on 3 or more inputs also shows which ones move it: an `estimate-model` slide (driver table with value, basis and range, tornado of the result at each driver's low and high), usually in the appendix.
 - **QA:** content·backup 장표의 `equation` 본문이 입력 2개(연산 한 번)이거나 +와 −만 쓰면 fail. `model` 장표는 드라이버가 결과 calc에 안 들어가거나, 값이 범위 밖이거나, 범위 있는 드라이버가 2개 미만이면 fail. 부록이 있는 덱에서 입력 3개 이상인 추정치에 모델 장표가 없으면 warn. 본문(content)에 `equation` 장표가 2장 이상이면 warn. 근거: 블라인드 리뷰 13쌍 중 6쌍에서 같은 지적 (feedback-log Round 3).
+- **EN (chart first, 2026-12-18):** If the title compares the result with a limit, a test or another number, chart that comparison and keep the calculation in a `basis` strip; number cards are for a title about how the number is built. A model held against a limit draws it (`result.threshold`). A table of formulas belongs in the source workbook, not on a slide.
+- **QA (2026-12-18):** 본문 `equation` 장표의 제목이 결과를 비교하면 warn. 제목에 한도·기준이 있는데 `model`에 `threshold`가 없으면 warn, 단위가 결과와 다르면 fail. 표의 행이 3개 이상, 절반 이상 산식이면 warn. 근거: 박스를 3개에서 5개로 늘려 규칙을 통과해도 인상이 거의 같았고, 산식만 모은 표는 검사에 걸리지 않았다.
+- **EN (ranges, 2026-12-18):** Model ranges come from the evidence (`range.kind: evidence`). A range we set is `assumption`: marked on the slide with its reason. No sourced range and not decisive → no range. Never past a value the source calls a ceiling or floor.
+- **QA (ranges):** `kind`나 `basis`가 없으면 fail, compile 모드의 `assumption`은 fail. `evidence`인데 출처 숫자와 안 맞거나, 출처가 상한·하한이라 한 값을 넘으면 warn. 근거: 시험 덱에서 자료의 "낙관적 상한 25%"를 50%까지 넓혔고, 이유가 소스 엑셀에만 있었음.
 
 ### 질문 방식 (2026-11-06, SKILL.md 운영 규칙)
 > 그거를 내가 타이핑으로 답변하는게 별로야. 앞에서처럼 너가 객관식처럼 옵션들을 주고(물론 내가 기입도 가능), 그렇게 해야 이탈이 덜 될 듯.
@@ -166,6 +171,15 @@
 
 ### A-02 · 제목이 지목한 것만 강조한다
 - 근거: 3개 묶음 이상. 강조색은 제목에 나온 항목에만 쓰고, 나머지는 중립색이다.
+- 강조색은 장표에서 가장 강한 표시다. 제목의 결론이 되는 막대·선·단계에만 쓰고, 결론을 설명하는 구성 요소(계산식 입력값, 워터폴 중간 단계, 범주 구분, 글머리표)에는 쓰지 않는다. 워터폴의 결론이 끝값이면 끝 막대를 강조한다. 애매하면 강조하지 않는다 (2026-12-19 피드백).
+- 강조 순위는 회색 < 짙은 남색(primary) < 쨍한 파랑(highlight)이다. 제목의 결론은 파랑, 제목이 그 결론과 견주는 상대는 남색(`compare`, 최대 2개), 나머지는 회색으로 칠한다.
+- (2026-12-19) 파란 막대가 맨 오른쪽이 아니면 뒤에 음영을 넣는다. 옆 패널이 그 막대의 이름이나 숫자를 다시 언급하면 패널의 굵은 세로선 중앙까지 선으로 자동으로 잇고(막대와 숫자를 피해 꺾는다), 아니면 차트에 짧은 설명을 반드시 단다(`focus.note`). 결론이 두 막대의 차이나 배수이면 막대가 아니라 그 차이를 파란색으로 칠한다(`gap`). 차트에 파란색이 있고 패널과 잇지 않았으면 패널의 큰 숫자는 남색이다.
+- (2026-12-19) 누적 막대도 같다. 제목의 결론이 그 층일 때만 파랑을 쓰고, 합을 이루는 한 부분일 뿐이면 강조하지 않는다. 이때 색은 아래부터 남색 → 중간 남회색 → 연회색으로 옅어진다. 파랑을 쓰면 나머지 층은 연한 회색으로 둔다(진회색은 파랑과 밝기가 비슷해 구분되지 않는다).
+- (2026-12-19) `focus.note`가 누군가의 말에 근거하면 "말한다"를 남긴다. 들은 말을 사실처럼 쓰지 않는다.
+- (2026-12-19) 결론이 성장률이면 막대가 아니라 성장률 화살표를 파란색으로 칠한다(`growth`). 막대 위의 사선 화살표이고, 두 기간을 비교하면 결론이 되는 기간만 파랑, 다른 기간은 남색이다. 누적 막대와 선은 오른쪽 이름 바로 아래에 성장률을 같은 색으로 붙이고, 맨 위에 "Growth a year, 2021–25"를 쓴다(자리가 없으면 이름 옆에 둔다). 실적과 전망은 점선 세로선으로 나눈다(`forecast_from`). 전망 막대는 연회색에 점선 테두리, 전망 선은 점선이다. 시나리오는 실적 구간을 함께 쓰고 전망에서 갈라진다. (공개 덱 근거: 성장률 122쪽/74덱, 전망 53쪽/39덱)
+- (2026-12-20) 파란 세로선으로 막대와 이어진 사이드바에는 색을 채운 박스(남색 박스 등)를 넣지 않는다. 파랑·연회색·남색이 한곳에 몰린다. 하단 결론은 얇은 가로선 아래 굵은 남색 문장으로 쓴다(렌더러가 자동으로 적용).
+- (2026-12-20) 전망 시나리오와 비교하는 한도·목표는 모든 기간에 같은 값을 가진 선으로 넣는다. 렌더러가 얇은 실선으로 그려 점선인 전망과 구분한다.
+- (2026-12-20) 제목이 "6개월 만에 거의 두 배"처럼 증가를 말로만 써도 성장률 화살표를 그린다. 2년이 안 되는 기간은 전체 증가율(`basis: "total"`)로 쓴다.
 - B-01, B-02와 연결된다. 눈이 가장 먼저 가는 곳이 제목이 말한 바로 그곳이어야 한다.
 - **QA:** 강조색 요소의 라벨이 제목에 등장하는가. 제목에 등장하는 항목이 강조돼 있는가.
 
@@ -234,6 +248,7 @@
   - 글자 수 450자 미만이면 warn(얇음), 1,300자 초과면 warn(빽빽함). statement 장표와 ghost 장표는 제외한다.
   - 한 장치(사이드바·콜아웃·띠·줄)가 본문 장표의 40%를 넘거나 세 장 연속이면 warn(A-10과 같은 이유: 반복은 지루하다).
   - 콜아웃의 target이 장표의 어떤 요소와도 맞지 않으면 fail.
+  - (2026-12-20, A-13) 표는 10장 이상 덱에서 4분의 1까지. 공개 덱의 표는 11%인데 스킬이 만든 덱은 약 3분의 1이었다. 한 지표의 두 상태(기준·최악, 현재·계획)는 덤벨, 연도가 가로로 놓인 표는 제목이 말하는 한 줄만 차트로 그린다. 넘거나 해당하면 warn. 지도·조직도·비용 곡선처럼 특정 자료가 필요한 유형은 자료가 있을 때만 쓰고, 다양성을 위해 억지로 넣지 않는다.
   - 차트 하나에 결론 한 줄뿐인 장표(사이드바·패널 없음, 450자 미만)는 warn. 차트 장표는 사이드바에 불렛과 값 행(`rows`)을 넣는다.
   - 사이드바 글이 160자 미만이고 값 행도 없으면 warn(아래가 빈다).
   - 콜아웃을 쓴 표는 모든 행에 `note`(평가 한 줄)를 넣어 오른쪽 평가 열을 채운다. 빠지면 warn.

@@ -7,6 +7,7 @@ so the data stays editable (D3).
 import copy
 import math
 import re
+from decimal import ROUND_HALF_UP, Decimal
 
 from lxml import etree
 from pptx import Presentation
@@ -54,7 +55,7 @@ class Spec:
         self.codes = {n["id"]: n["code"] for n in spec.get("issue_tree", []) if n.get("code")}
         self._key = None
         self.exec = spec.get("storyline", {}).get("exec_summary", [])
-        self._imp_n = 0
+        self._imp_n, self._imp_last = 0, None
         self._side_n = 0
 
     SIDEBAR_STYLES = ("box", "open")
@@ -70,12 +71,19 @@ class Spec:
 
     IMPLICATION_STYLES = ("dark", "rule", "bar", "alert")  # reference "bottom-line box" first, then varied
 
-    def implication_style(self, sb):
-        """Explicit style wins; otherwise rotate through the four in deck order so no two neighbours look alike."""
-        if sb.get("implication_style"):
-            return sb["implication_style"]
-        st = self.IMPLICATION_STYLES[self._imp_n % len(self.IMPLICATION_STYLES)]
-        self._imp_n += 1
+    def implication_style(self, sb, linked=False):
+        """Explicit style wins; otherwise rotate through the four in deck order so no two neighbours look alike.
+        Beside the accent edge of a linked sidebar a filled box would be a third colour: always the plain rule."""
+        st = sb.get("implication_style")
+        if linked:
+            st = "rule"
+        elif not st:
+            st = self.IMPLICATION_STYLES[self._imp_n % 4]
+            if st == self._imp_last:
+                self._imp_n += 1
+                st = self.IMPLICATION_STYLES[self._imp_n % 4]
+            self._imp_n += 1
+        self._imp_last = st
         return st
 
     def low_confidence(self, slide):
@@ -119,7 +127,7 @@ class Spec:
         if not d.get("calc"):
             return d["value"]
         seen = (_seen or set()) | {did}
-        e = d["calc"].replace("−", "-").replace("×", "*").replace("÷", "/")
+        e = d["calc"].replace("−", "-").replace("×", "*").replace("÷", "/").replace("^", "**")
         env = {}
         for k, i in enumerate(sorted(self.dp, key=len, reverse=True)):
             e2 = re.sub(rf"(?<![\w.]){re.escape(i)}(?![\w-])", f"_v{k}", e)
@@ -161,10 +169,10 @@ def has_placeholder(obj):
 # ---------------------------------------------------------------- formatting
 
 def _safe_eval(expr, env):
-    """+ − × ÷ on numbers and names from env only (data point calc)."""
+    """+ − × ÷ ^ on numbers and names from env only (data point calc)."""
     import ast
     import operator
-    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.Pow: operator.pow}
     def ev(n):
         if isinstance(n, ast.Expression): return ev(n.body)
         if isinstance(n, ast.BinOp) and type(n.op) in ops: return ops[type(n.op)](ev(n.left), ev(n.right))
@@ -181,6 +189,11 @@ def excel_format(unit, value_format=None):
     return {"%": "0.0%", "x": '0.0"x"', "$M": '"$"#,##0"M"', "$B": '"$"#,##0.0"B"'}.get(unit or "", "#,##0.0")
 
 
+def half_up(v, decimals):
+    """Round as Excel and readers do: 0.075 -> 0.08. Python's own formatting reads the stored 0.07499… and gives 0.07."""
+    return Decimal(f"{v:.12g}").quantize(Decimal(1).scaleb(-decimals), ROUND_HALF_UP)
+
+
 def _num(v, decimals=None):
     if decimals is None:
         # whole numbers without decimals, else one; two only when one would round to a whole number the value
@@ -193,10 +206,22 @@ def _num(v, decimals=None):
             decimals = 2
         else:
             decimals = 1
-    return f"{v:,.{decimals}f}"
+    return f"{half_up(v, decimals):,.{decimals}f}"
 
 
 SCALE_UNITS = ("k", "K", "M", "B", "bn")
+
+
+def _num_unit(v, unit):
+    """Amounts: $0.7M, not $0.658M (an exact $0.25M stays); a price in plain dollars shows its cents ($7.55, $3.90)."""
+    a = abs(v)
+    if unit == "$" and a < 100 and abs(v - round(v)) > 1e-9:
+        return _num(v, 2) if a >= 0.1 or abs(v - round(v, 2)) < 1e-9 else _num(v)
+    if unit != "$" and 0.095 <= a < 1 and abs(v - round(v, 2)) > 1e-9:
+        return _num(v, 1 if a < 0.95 else 2)
+    if unit != "$" and a >= 1 and abs(v - round(v)) > 1e-9:
+        return _num(v, 1)  # $3.0M in the chart and in the cards, not $2.98M in one of them
+    return _num(v)
 
 
 def fmt(value, unit=None, value_format=None, signed=False):
@@ -204,14 +229,17 @@ def fmt(value, unit=None, value_format=None, signed=False):
     if value is None:
         return "?"
     sign = "+" if (signed and value > 0) else ""
-    if value < 0 and unit and unit.startswith("$"):  # −$3.3M, not $−3.3M
-        return "−" + fmt(-value, unit, value_format)
+    if value == 0 and (unit or "").startswith("$") and unit[1:] in ("",) + SCALE_UNITS:
+        return "$0"  # not $0.0M; $0/month keeps its unit
+    if value < 0:  # −$3.3M, not $−3.3M; and $0.0M, not −$0.0M, when it rounds to zero
+        out = fmt(-value, unit, value_format)
+        return "−" + out if re.search("[1-9]", out) else out
     if value_format:
         f = value_format
         decimals = len(re.match(r"0*", f.split(".")[1]).group(0)) if "." in f else 0
         if f.endswith("%"):
-            return f"{sign}{value * 100:.{decimals}f}%".replace("-", "−")
-        out = f"{value:,.{decimals}f}"
+            return f"{sign}{half_up(value * 100, decimals):.{decimals}f}%".replace("-", "−")
+        out = f"{half_up(value, decimals):,.{decimals}f}"
         if unit == "x":
             out = _num(value) + "x"
         elif unit and unit.startswith("$"):
@@ -224,14 +252,26 @@ def fmt(value, unit=None, value_format=None, signed=False):
     elif unit == "x":
         out = _num(value) + "x"
     elif unit and unit.startswith("$"):
-        out = "$" + _num(value) + unit[1:]
+        out = "$" + _num_unit(value, unit) + unit[1:]
     elif unit == "pp":
         out = _num(value) + " pp"
     elif unit in SCALE_UNITS:  # 4.2M, 120k: the scale word is part of the number
-        out = _num(value) + unit
+        out = _num_unit(value, unit) + unit
     else:
         out = _num(value)
     return (sign + out).replace("-", "−")
+
+
+def _shared_decimals(spec, points, scale=1):
+    """One number of decimals for values read side by side (5.0 beside 5.2, not 5): what most data points ask for,
+    else the most any of them needs."""
+    ds = [d for d in map(spec.dpoint, points) if d and d.get("value") is not None]
+    own = [d["decimals"] for d in ds if d.get("decimals") is not None]
+    if len(own) > len(ds) / 2:
+        return max(set(own), key=own.count)
+    unit = lambda d: d.get("unit") or ""
+    texts = [_num_unit(d["value"], unit(d)) if unit(d).startswith("$") or unit(d) in SCALE_UNITS else _num(d["value"] * scale) for d in ds]
+    return max([len(t_.split(".")[1]) if "." in t_ else 0 for t_ in texts] or [0])
 
 
 def _join_range(lo, hi):
@@ -474,6 +514,28 @@ def source_line(spec, slide):
 
 # ---------------------------------------------------------------- body area
 
+def _foot_lines_h(slide):
+    """Height of the footnotes as they wrap."""
+    return G["line_h"] * sum(max(1, _lines(f"{i + 1}  {n}", G["title_w"], S["source"])) for i, n in enumerate(slide.get("footnotes") or []))
+
+
+def _sowhat_h(slide):
+    """Height of the so-what band: one line by default, more when the sentence wraps."""
+    if not slide.get("so_what") or slide.get("status") == "ghost":
+        return 0.0
+    line = slide.get("so_what_style") == "line"
+    size, w = S["sowhat"] + (2 if line else 0), G["slide_w"] - 2 * G["margin"] - (0.3 if line else 0.5)
+    need = _est_h(slide["so_what"], w, size, 1.0, bold=True, title=True)
+    return G["sowhat_h"] if need < size * 1.6 / 72 else max(G["sowhat_h"], need + 0.22)
+
+
+BASIS_LEAD = "How we estimated it: "
+
+
+def _basis_line_h(slide, w):
+    return _est_h(f"**{BASIS_LEAD}**{slide['basis_line']}", w, S["small"], 1.0)
+
+
 def body_box(slide):
     """(x, y, w, h) of the body: leaves room for the sidebar and the so-what bar."""
     m = G["margin"]
@@ -481,12 +543,13 @@ def body_box(slide):
     w = G["slide_w"] - 2 * m
     bottom = G["content_bottom"]
     if slide.get("so_what") and slide.get("status") != "ghost":
-        bottom -= G["sowhat_h"] + G["gap"]
-    if (slide.get("footnotes")):  # wrapped footnotes take their real lines, so they never sit on the body
-        bottom -= G["line_h"] * sum(max(1, _lines(f"{i + 1}  {n}", G["title_w"], S["source"]))
-                                    for i, n in enumerate(slide["footnotes"]))
+        bottom -= _sowhat_h(slide) + G["gap"]
+    bottom -= _foot_lines_h(slide)  # wrapped footnotes take their real lines, so they never sit on the body
     if slide.get("basis") and slide.get("status") != "ghost":
         bottom -= BASIS_H + G["gap"]
+    elif slide.get("basis_line") and slide.get("status") != "ghost":
+        side = (slide.get("layout") or {}).get("variant") == "takeaway_sidebar" and (slide.get("body") or {}).get("kind") != "matrix"
+        bottom -= _basis_line_h(slide, w - (G["sidebar_w"] + G["gap"] * 1.6 if side else 0)) + 0.1
     lay = slide.get("layout") or {}
     has_side = lay.get("variant") == "takeaway_sidebar" or slide.get("status") == "ghost"
     if has_side and ((slide.get("body") or {}).get("kind") != "matrix" or slide.get("status") == "ghost"):
@@ -504,9 +567,11 @@ def sidebar(c, spec, slide, x=None, w=None):
     w = w or G["sidebar_w"]
     x = x if x is not None else G["slide_w"] - m - w
     y = G["content_top"]
-    bottom = G["content_bottom"] - ((G["sowhat_h"] + G["gap"]) if slide.get("so_what") else 0)
+    bottom = G["content_bottom"] - ((_sowhat_h(slide) + G["gap"]) if slide.get("so_what") else 0)
+    bottom -= _foot_lines_h(slide) if slide.get("so_what") else max(0.0, _foot_lines_h(slide) - G["line_h"])  # one line has its own room
     h = bottom - y
-    open_ = spec.sidebar_style(sb) == "open"
+    linked = _linked(slide, spec)
+    open_ = spec.sidebar_style(sb) == "open" and not linked
     dark = t["dark_sidebar"] and not open_
     if open_:  # no panel: a heavy rule on top, text on the slide background
         c.line(x, y, x + w, y, color=t["primary"], weight=3)
@@ -514,23 +579,31 @@ def sidebar(c, spec, slide, x=None, w=None):
         pad = 0.04
     else:
         c.rect(x, y, w, h, fill=t["sidebar"], radius=0.06 if t["bar_radius"] else None)
-        if (slide.get("body") or {}).get("kind") != "matrix":
+        if linked:  # the line from the highlighted bars ends on this edge
+            c.rect(x, y, 0.05, h, fill=t["highlight"])
+            if getattr(c, "link", None):
+                bx, starts, (b0, b1), walls, limits = c.link
+                path = _route(bx, starts + [v for v in (y + h / 2,) if b0 <= v <= b1], walls, limits, (x, y + h / 2, h), getattr(c, "bench_y", None))
+                if path:
+                    _leader(c, path)
+        elif (slide.get("body") or {}).get("kind") != "matrix":
             c.rect(x - G["gap"] * 1.35, y + h / 2 - 0.17, 0.2, 0.34, fill=t["sidebar"], shape=MSO_SHAPE.CHEVRON)
         ink = t["sidebar_text"]
-        pad = 0.28
+        pad = 0.2 if linked else 0.28
     cy = y + 0.24
     if sb.get("implication"):  # what it means for us: its own box at the foot of the sidebar
         isz = S["body"] + 1
-        istyle = spec.implication_style(sb)
+        istyle = spec.implication_style(sb, linked)
         alert = istyle == "alert"
+        mark = t["primary"] if (exhibit_has_accent(slide.get("body")) or sb.get("kind") == "big_number") and not dark else t["highlight"]  # one accent per slide
         bx, bw = x + pad - 0.08, w - 2 * pad + 0.16
         if alert:  # variant: a solid circle with "!" on a tinted panel, headed like a callout
             d = 0.42
             tw_ = bw - d - 0.42
             ih = max(d + 0.32, _est_h(sb["implication"], tw_, isz, 1.12, bold=True) + 0.34)
             iy = bottom - pad + 0.08 - ih
-            c.rect(bx, iy, bw, ih, fill=tint(t["highlight"]) if not dark else t["primary"], line=t["highlight"], weight=1)
-            dot = c.rect(bx + 0.16, iy + 0.16, d, d, fill=t["highlight"], shape=MSO_SHAPE.OVAL)
+            c.rect(bx, iy, bw, ih, fill=tint(mark) if not dark else t["primary"], line=mark, weight=1)
+            dot = c.rect(bx + 0.16, iy + 0.16, d, d, fill=mark, shape=MSO_SHAPE.OVAL)
             for side in ("margin_top", "margin_bottom", "margin_left", "margin_right"):
                 setattr(dot.text_frame, side, 0)
             c.label_in(dot, "!", size=S["header"] + 3, bold=True, color=t["white"], font=t["font_title"])
@@ -544,18 +617,19 @@ def sidebar(c, spec, slide, x=None, w=None):
             c.text(bx + 0.2, iy + 0.15, tw_, ih - 0.3, sb["implication"], size=isz, bold=True, font=t["font_title"],
                    color=t["white"], line_spacing=1.1, anchor="m")
         elif istyle == "rule":  # no box: a rule, then a bold line in the accent colour
+            bx, bw = x + pad, w - 2 * pad  # on the edges of the text above
             tw_ = bw
             ih = _est_h(sb["implication"], tw_, isz, 1.1, bold=True, title=True) + 0.22
             iy = bottom - pad + 0.08 - ih
-            c.line(bx, iy, bx + bw, iy, color=t["highlight"], weight=1.5)
+            c.line(bx, iy, bx + bw, iy, color=mark, weight=1.5)
             c.text(bx, iy + 0.14, tw_, ih - 0.14, sb["implication"], size=isz, bold=True, font=t["font_title"],
-                   color=t["highlight"] if not dark else t["white"], line_spacing=1.1)
+                   color=mark if not dark else t["white"], line_spacing=1.1)
         else:  # default: white panel with the accent bar
             tw_ = w - 2 * pad - 0.32
             ih = _est_h(sb["implication"], tw_, isz, 1.12, bold=True) + 0.3
             iy = bottom - pad + 0.08 - ih
             c.rect(bx, iy, bw, ih, fill=t["white"] if not dark else t["primary"])
-            c.rect(bx, iy, 0.07, ih, fill=t["highlight"])
+            c.rect(bx, iy, 0.07, ih, fill=mark)
             c.text(x + pad + 0.14, iy + 0.15, tw_, ih - 0.3, sb["implication"], size=isz, bold=True,
                    color=t["title"] if not dark else t["white"], line_spacing=1.12, anchor="m")
         bottom = iy - 0.12
@@ -563,23 +637,25 @@ def sidebar(c, spec, slide, x=None, w=None):
         size = S["takeaway"] + 2
         hh = _est_h(sb["header"], w - 2 * pad, size, 1.0, bold=True, title=True)
         c.text(x + pad, cy, w - 2 * pad, hh, sb["header"], size=size, bold=True, color=t["title"] if open_ else ink, font=t["font_title"], line_spacing=1.0)
-        cy += hh + (0.06 if sb.get("kind") == "big_number" else 0.2)
+        cy += hh + (0.16 if sb.get("kind") == "big_number" else 0.2)
     kind = sb.get("kind")
     if kind == "big_number":
         p = sb.get("big_number")
         color = (t["big_number"] if spec.dpoint(p) else t["placeholder"])
+        if color == t["highlight"] and not linked and exhibit_has_accent(slide.get("body")):
+            color = t["primary"]  # the accent stays with the bars; a linked sidebar is about them and shares it
         bsize = S["big_number"] + 10
         bh = bsize * 1.0 / 72  # the box hugs the figures; Georgia's line gap would leave a hole above them
         c.text(x + pad, cy, w - 2 * pad, bh, dp_fmt(spec, p), size=bsize, bold=True, color=color, font=t["font_title"],
                line_spacing=0.85)
-        cy += bh + 0.12
+        cy += bh + (0.08 if sb.get("header") else 0.12)
         if sb.get("caption"):
             ch = _est_h(sb["caption"], w - 2 * pad, S["body"] + 1, 1.1)
             c.text(x + pad, cy, w - 2 * pad, ch, sb["caption"], size=S["body"] + 1, color=ink, line_spacing=1.1)
-            cy += ch + 0.22
+            cy += ch + (0.16 if sb.get("header") else 0.22)
     if kind == "reasons":
         n = len(sb.get("reasons", []))
-        room = (bottom - (0.55 if sb.get("note") else 0.2)) - cy
+        room = (bottom - (0.25 + max(0.3, _est_h(sb["note"], w - 2 * pad, S["label"] + 1, 1.05, bold=True)) if sb.get("note") else 0.2)) - cy
         step = room / max(1, n)
         for i, r in enumerate(sb.get("reasons", [])):
             ry = cy + i * step
@@ -590,7 +666,7 @@ def sidebar(c, spec, slide, x=None, w=None):
             known = pt and spec.dpoint(pt)
             runs = [(head, {"bold": True, "color": ink, "size": S["header"] + 1})]
             if known:
-                runs.append(("   " + dp_fmt(spec, pt), {"bold": True, "color": t["highlight"], "size": S["header"] + 1}))
+                runs.append(("   " + dp_fmt(spec, pt), {"bold": True, "color": ink, "size": S["header"] + 1}))
             c.text(x + pad + 0.5, ry, w - 2 * pad - 0.5, 0.35, [runs], size=S["header"])
             paras = [[(r["detail"], {"color": ink})]]
             if pt and not known:
@@ -604,13 +680,18 @@ def sidebar(c, spec, slide, x=None, w=None):
                 c.line(x + pad, ry + step - 0.1, x + w - pad, ry + step - 0.1, color=t["rule"])
     rows = sb.get("rows", [])
     vw = 1.0
+    if rows:  # the value column is as wide as its longest number, so "−$2.65M" keeps its unit on the line
+        need = max(measure.width_pt(dp_fmt(spec, r["point"]), t["font_title"], S["header"] + 2, True) for r in rows) / 72.0 + 0.12
+        vw = min(max(vw, need), (w - 2 * pad) * 0.45)
     lw_ = w - 2 * pad - vw - 0.1
     def row_need(r):  # label (wraps early: bold, conservative), basis line, bar, gap
         lh = _est_h(r["label"], lw_, S["body"] - 1, 1.0, bold=bool(r.get("highlight")))
         bh_ = (_est_h(r["basis"], lw_, S["label"], 1.0) + 0.04) if r.get("basis") else 0
         return max(0.3, lh) + bh_ + 0.04 + 0.08 + 0.1
     needs_r = [row_need(r) for r in rows]
-    reserve = (sum(needs_r) + 0.3 if rows else 0) + (0.5 if sb.get("note") else 0) + 0.1
+    note_h = _est_h(sb["note"], w - 2 * pad, S["label"] + 1, 1.05, bold=True) if sb.get("note") else 0
+    more = max(0, note_h - 0.3)  # a note of two lines moves everything above it up
+    reserve = (sum(needs_r) + 0.3 if rows else 0) + (0.5 + more if sb.get("note") else 0) + 0.1
     bullets = sb.get("bullets", [])
     if bullets:
         room = bottom - reserve - cy
@@ -622,7 +703,7 @@ def sidebar(c, spec, slide, x=None, w=None):
             SIDEBAR_WARN.append(f"slide {slide['id']}: sidebar bullets and value rows do not both fit; shorten the bullets or drop a row")
         numbered = sb.get("markers")
         for k_, (b, bh) in enumerate(zip(bullets, heights)):
-            runs = [] if numbered else [("▪  ", {"color": t["highlight"] if not dark else ink})]
+            runs = [] if numbered else [("▪  ", {"color": t["primary"] if not dark else ink})]
             for k, part in enumerate(b.split("**")):
                 if part:
                     runs.append((part, {"color": ink, "bold": k % 2 == 1}))
@@ -637,16 +718,18 @@ def sidebar(c, spec, slide, x=None, w=None):
                                 f"{'implication box' if sb.get('implication') else 'rows or note'}; shorten or drop a bullet")
     if rows:
         # rows sit on the bottom of the sidebar so they can never run out of it (F6); bullets fill the space above
-        cy = (bottom - (0.55 if sb.get("note") else 0.1)) - sum(needs_r) - 0.12
+        cy = (bottom - (0.55 + more if sb.get("note") else 0.1)) - sum(needs_r) - 0.12
         c.line(x + pad, cy, x + w - pad, cy, color=t["rule"] if not dark else ink)
         cy += 0.12
         vals = [abs(spec.value(r["point"]) or 0) for r in rows]
         vmax = max(vals) or 1
         spare = 0.0
         same_unit = len({(spec.dpoint(r["point"]) or {}).get("unit") for r in rows}) == 1
+        taken = exhibit_has_accent(slide.get("body"))
         for r, v, nd in zip(rows, vals, needs_r):
             rh = nd + spare
             on = r.get("highlight")
+            accent = on and not taken  # the exhibit has the accent already: the row is bold only
             ph = spec.dpoint(r["point"]) is None
             lh = _est_h(r["label"], lw_, S["body"] - 1, 1.0, bold=bool(on))
             c.text(x + pad, cy, lw_, lh, r["label"], size=S["body"] - 1, bold=on, color=ink, line_spacing=1.0)
@@ -654,18 +737,21 @@ def sidebar(c, spec, slide, x=None, w=None):
                 bh_ = _est_h(r["basis"], lw_, S["label"], 1.0)
                 c.text(x + pad, cy + lh + 0.02, lw_, bh_, r["basis"], size=S["label"], color=t["muted"] if not dark else ink, line_spacing=1.0)
                 lh += bh_ + 0.04
-            c.text(x + w - pad - vw, cy - 0.03, vw, 0.34, dp_fmt(spec, r["point"]), size=S["header"] + 2, bold=True, font=t["font_title"],
-                   color=t["placeholder"] if ph else (t["highlight"] if on else ink), align="r")
+            val_ = dp_fmt(spec, r["point"])
+            c.text(x + w - pad - vw, cy - 0.03, vw, 0.34, val_, bold=True,
+                   size=_fit_width([val_], vw - 0.06, t["font_title"], S["header"] + 2, min_size=10, bold=True), font=t["font_title"],
+                   color=t["placeholder"] if ph else (t["highlight"] if accent else ink), align="r")
             by = cy + max(0.3, lh) + 0.04
             if same_unit:  # bars compare values only when they share a unit
                 bw_ = (w - 2 * pad) * (v / vmax if not ph else 0.4)
-                c.rect(x + pad, by, max(0.04, bw_), 0.08, fill=None if ph else (t["highlight"] if on else t["other_bars"]),
+                c.rect(x + pad, by, max(0.04, bw_), 0.08, fill=None if ph else (t["highlight"] if accent else t["primary"] if on and not dark else t["other_bars"]),
                        line=t["placeholder"] if ph else None, dash=ph)
             else:
                 c.line(x + pad, by + 0.06, x + w - pad, by + 0.06, color=t["rule"] if not dark else ink)
             cy = max(cy + rh, by + 0.14)
     if sb.get("note"):
-        c.text(x + pad, bottom - 0.45, w - 2 * pad, 0.3, sb["note"], size=S["label"] + 1, bold=True, color=t["caution_ink"] if not dark else ink)
+        nh_ = max(0.3, _est_h(sb["note"], w - 2 * pad, S["label"] + 1, 1.05, bold=True))
+        c.text(x + pad, bottom - 0.15 - nh_, w - 2 * pad, nh_, sb["note"], size=S["label"] + 1, bold=True, color=t["title"] if not dark else ink, line_spacing=1.05)
 
 
 # ---------------------------------------------------------------- charts
@@ -743,8 +829,14 @@ def _broken(names, slot_w, family, size):
     """Names with line breaks where they wrap in slot_w: PowerPoint keeps a level category name on one line
     and lets it run into its neighbours, but honours a line break in the name."""
     out = []
-    for n in names:
-        if measure.width_pt(str(n), family, size) / 72.0 <= slot_w * 1.25:
+    wide = [measure.width_pt(str(n), family, size) / 72.0 for n in names]
+    crowded = set()
+    for i in range(len(names) - 1):  # two neighbours that would touch: the wider one that has a space to break at
+        pair = sorted((k for k in (i, i + 1) if " " in str(names[k]).strip() and wide[k] > slot_w), key=lambda k: -wide[k])
+        if pair and not crowded & {i, i + 1} and (wide[i] + wide[i + 1]) / 2 + 0.08 > slot_w / 0.96:
+            crowded.add(pair[0])
+    for i, n in enumerate(names):
+        if wide[i] <= slot_w * 1.25 and i not in crowded:
             out.append(n)  # PowerPoint lays out a name a little wider than its slot by itself; a break would clip it
             continue
         lines_, cur = [], ""
@@ -808,12 +900,47 @@ def _sorted(body, spec):
     return cats, series
 
 
+def _forecast_at(body):
+    """Index of the first forecast category, or None."""
+    fc, cats = body.get("forecast_from"), body.get("categories") or []
+    return cats.index(fc) if fc in cats[1:] and body.get("chart_type") in FORECAST_TYPES else None
+
+
 def chart(c, spec, slide, body, box):
+    at = _forecast_at(body)
+    if at is None:
+        return _chart_roomy(c, spec, slide, body, box)
+    x, y, w, h = box
+    gf = _chart_roomy(c, spec, slide, body, (x, y + 0.28, w, h - 0.28))
+    _divider(c, gf, at, len(body["categories"]), y, body["chart_type"] == "line")
+    return gf
+
+
+def _chart_roomy(c, spec, slide, body, box):
+    tree, warned = c.slide.shapes._spTree, len(SIDEBAR_WARN)
+    n = len(tree)
+    try:
+        return _chart(c, spec, slide, body, box)
+    except _NoRoom:
+        for el in list(tree)[n:]:
+            for ref in el.iter(qn("c:chart")):
+                c.slide.part.drop_rel(ref.get(qn("r:id")))
+            tree.remove(el)
+        del SIDEBAR_WARN[warned:]
+        x, y, w, h = box
+        strip = _est_h(body["focus"]["note"], min(w, 4.4), S["label"] + 1, 1.05) + 0.24
+        return _chart(c, spec, slide, dict(body, _strip=strip), (x, y + strip, w, h - strip))
+
+
+FORECAST_TYPES = ("column", "stacked_column", "stacked_100", "line")
+
+
+def _chart(c, spec, slide, body, box):
     x, y, w, h = box
     t = c.t
     ctype = body["chart_type"]
     if ctype == "waterfall":
-        return waterfall(c, spec, body, box)
+        return waterfall(c, spec, body, box, slide)
     if ctype == "scatter":
         return scatter(c, spec, slide, body, box)
     if ctype == "stacked_area":
@@ -821,6 +948,26 @@ def chart(c, spec, slide, body, box):
     cats, series = _sorted(body, spec)
     known = [spec.value(p) for s in series for p in s["points"] if spec.value(p) is not None]
     stand_in = (sum(known) / len(known)) if known else None
+    fc, growth = _forecast_at(body), _growth_entries(spec, body)
+    if any(g["series"] for g in growth) and (w < 5 or ctype == "stacked_column" and (w - 2.8) / len(cats) < 0.5):
+        SIDEBAR_WARN.append(f"slide {slide.get('id')}: no room beside the chart for the growth rates of its layers or lines, so they are not "
+                            "drawn; give the chart more width or fewer periods")
+        growth = [g for g in growth if not g["series"]]
+    arrows = [g for g in growth if not g["series"]]
+    multi = len(series) > 1
+    ends = ctype == "line" and (multi or bool(growth) or fc is not None)  # values at the line ends, on a fixed plot
+    # a level line among the cases (a limit, a target) is not a forecast: thin and solid all the way, and no part of the fan
+    flat = {s_["name"] for s_ in series if len({spec.value(p) for p in s_["points"]}) == 1 and spec.value(s_["points"][0]) is not None} \
+        if ends and multi and fc is not None else set()
+    cases = [s_ for s_ in series if s_["name"] not in flat]
+    fan = ends and fc is not None and len(cases) > 1 and len({tuple(p.get("data_ref") or "" for p in s_["points"][:fc]) for s_ in cases}) == 1
+    named = ctype == "stacked_column" and multi and (bool(growth) or fc is not None) and (w - 1.65) / len(cats) >= 0.5  # layers named at the right, with their growth: no legend
+    names_w = min(1.4, max(measure.width_pt(s_["name"], t["font_body"], S["label"] + 1, True) for s_ in series) / 72 + 0.1) if named else 0
+    rated = named and len(arrows) < len(growth)
+    under = rated and sum(_rate_h(s_["name"], max(names_w, RATE_W), S["label"] + 1) + 0.04 for s_ in series) < h - 1.0  # rates under the names, else beside them
+    names_w = max(names_w + 0.08, RATE_W) if under else names_w
+    side = (names_w + 0.25 + (GROWTH_W if rated and not under else 0)) if named else 0
+    wp = w - side  # width the columns have
     bench = body.get("benchmark")
     bench_line = bench if (bench and ctype in ("column", "line", "stacked_column")) else None
     if bench_line:
@@ -835,7 +982,7 @@ def chart(c, spec, slide, body, box):
     if ctype in ("bar", "survey_bar"):
         cd.categories = cats
     else:  # level names wrap only at line breaks we put in
-        v_slot = w * 0.92 / max(len(cats), 1) * 0.96
+        v_slot = wp * 0.92 / max(len(cats), 1) * 0.96
         cd.categories = _broken(cats, v_slot, t["font_body"], _fit_names(cats, v_slot, t["font_body"], S["label"] + 1)[0])
     for s in series:
         vals = []
@@ -852,9 +999,9 @@ def chart(c, spec, slide, body, box):
     ch.font.name = t["font_body"]
     ch.font.size = Pt(S["label"] + 1)
     if bench_line:
-        _bench_line(c, spec, ch, bench_line, (x, y, w, h), [v for s_ in series for v in [spec.value(p) for p in s_["points"]] if v is not None], unit, body.get("value_format"))
-    multi = len(series) > 1
-    ch.has_legend = multi and ctype != "line"
+        bench_lh = _bench_line(c, spec, ch, bench_line, (x, y, w, h), [v for s_ in series for v in [spec.value(p) for p in s_["points"]] if v is not None], unit, body.get("value_format"), cats if ctype != "line" else (),
+                              [spec.value(p) for p in series[0]["points"]] if ctype == "column" and not multi else None) or 0.78
+    ch.has_legend = multi and ctype != "line" and not named
     if ch.has_legend:
         ch.legend.position = XL_LEGEND_POSITION.TOP
         ch.legend.include_in_layout = False
@@ -866,13 +1013,26 @@ def chart(c, spec, slide, body, box):
             if ctype == "stacked_column" else [spec.value(p) for s_ in series for p in s_["points"] if spec.value(p) is not None]
         head = 1.15 if ctype in ("bar", "survey_bar") else 1.12
         if tops and min(tops) >= 0 and max(tops) > 0:
+            if ctype in ("bar", "survey_bar"):  # a narrow panel: its label ("61%") needs more than a fixed share of the bar's room
+                fam_ = t["font_body"]
+                names_w = min(w * 0.38, max(measure.width_pt(str(n_), fam_, S["label"] + 1) for n_ in cats) / 72.0) + 0.2
+                lab_ = measure.width_pt(fmt(max(tops), unit, nf), fam_, S["label"] + 2, True) / 72.0 + 0.2
+                head = max(head, 1 / (1 - min(0.4, lab_ / max(0.8, w - names_w))))
             ch.value_axis.minimum_scale = 0
             ch.value_axis.maximum_scale = max(tops) * head
         elif tops and min(tops) < 0:
             # room past the most negative bar for its value label, so it stays clear of the category names
             span = max(max(tops), 0) - min(tops)
-            ch.value_axis.minimum_scale = min(tops) - span * 0.16
-            ch.value_axis.maximum_scale = max(max(tops), 0) + span * (head - 1)
+            lo_pad, hi_pad = 0.16, head - 1
+            if ctype in ("bar", "survey_bar"):  # measured: a long label ("−$4.75M") needs more than a fixed share
+                fam_ = t["font_body"]
+                names_w = min(w * 0.38, max(measure.width_pt(str(n_), fam_, S["label"] + 1) for n_ in cats) / 72.0) + 0.2
+                lab = lambda v_: measure.width_pt(fmt(v_, unit, nf), fam_, S["label"] + 2, True) / 72.0 + 0.2
+                room = max(1.0, w - names_w)
+                fl, fr = min(0.35, lab(min(tops)) / room), min(0.35, lab(max(tops)) / room)
+                lo_pad, hi_pad = max(lo_pad, fl / (1 - fl - fr)), max(hi_pad, fr / (1 - fl - fr))
+            ch.value_axis.minimum_scale = min(tops) - span * lo_pad
+            ch.value_axis.maximum_scale = max(max(tops), 0) + span * hi_pad
     short_chart(slide.get("id"), h - (0.4 if multi else 0))
     # fit names and value labels to the room each category gets: a half-width panel has far less of it
     fam = t["font_body"]
@@ -880,6 +1040,8 @@ def chart(c, spec, slide, body, box):
     horiz = ctype in ("bar", "survey_bar")
     grouped = n_ser > 1 and ctype not in ("stacked_column", "stacked_100", "line")
     name_size, label_size = S["label"] + 1, S["label"] + 2
+    # PowerPoint wraps a value label wider than a fifth of the chart, whatever its wrap setting ("$2.78 / M")
+    label_cap = w * 0.2 - 0.1
     if horiz:
         plot_h = h - (0.4 if multi else 0.1)
         slot = plot_h / max(n_cat, 1)
@@ -888,18 +1050,21 @@ def chart(c, spec, slide, body, box):
             if thick * 1.1 * 72 / 1.2 >= label_size:
                 break
         label_size = max(9, min(label_size, math.floor(thick * 1.1 * 72 / 1.2 * 2) / 2))
+        label_size = _fit_width([fmt(spec.value(p), unit, nf) for s_ in series for p in s_["points"] if spec.value(p) is not None],
+                                label_cap, fam, label_size, bold=True)
         name_size, fits = _fit_names(cats, w * 0.38, fam, name_size, slot_h=slot)
         if thick * 72 / 1.2 < 9 * 0.9:
             SIDEBAR_WARN.append(f"slide {slide.get('id')}: {n_cat} x {n_ser} bars are too thin for their value "
                                 "labels at this size; give the chart a full-width panel or fewer series")
     elif ctype != "line":
-        slot = w * 0.92 / max(n_cat, 1)
+        slot = wp * 0.92 / max(n_cat, 1)
         texts = [fmt(spec.value(p), unit, nf) for s_ in series for p in s_["points"] if spec.value(p) is not None]
         stacked_ = ctype in ("stacked_column", "stacked_100")
         for gap in ((45, 20) if grouped else (45,)):  # narrower gaps only when the labels need the room
             bar_w = slot / ((n_ser if grouped else 1) + gap / 100)
             # grouped labels sit over their own bar; stacked ones sit inside it and wrap ('$0.27 / M') when wider
             label_room = bar_w * 1.15 if grouped else (bar_w * 0.95 if stacked_ else slot * 0.96)
+            label_room = min(label_room, label_cap)
             if _fit_width(texts, label_room, fam, label_size, bold=True) == label_size:
                 break
         label_size = _fit_width(texts, label_room, fam, label_size, bold=True)
@@ -936,32 +1101,48 @@ def chart(c, spec, slide, body, box):
         plot_h = h - (0.45 if multi else 0.1) - 0.35
         return top > 0 and abs(v) / (top * 1.12) * plot_h < size * 1.2 / 72.0
     highlight = set(body.get("highlight", []))
-    colors = series_colors(t, [s_["name"] for s_ in series], highlight, line=ctype == "line") if multi else [t["other_bars"]]
+    colors = series_colors(t, [s_["name"] for s_ in series], highlight, line=ctype == "line", compare=body.get("compare", []),
+                           stack=ctype in ("stacked_column", "stacked_100")) if multi else [t["other_bars"]]
+    colors = [t["gray_dark"] if s_["name"] in flat and s_["name"] not in highlight and s_["name"] not in body.get("compare", []) else k
+              for s_, k in zip(series, colors)]
     if multi and len(series) > 5:
         SIDEBAR_WARN.append(f"slide {slide.get('id')}: {len(series)} series cannot all be told apart by color; "
                             "group the smallest into 'Other' (5 at most)")
     starts_crowded = False
+    tucked = set()  # columns whose value sits inside the bar
     if ctype == "line" and multi:
         firsts = sorted(v for v in (spec.value(s_["points"][0]) for s_ in series if s_["points"]) if v is not None)
         allv = [v for s_ in series for v in (spec.value(p_) for p_ in s_["points"]) if v is not None]
         lo_, hi_, _ = _nice_axis(allv, pad=0.06) if allv else (0, 1, 1)  # the axis _line_end_labels sets
         gaps = [b_ - a_ for a_, b_ in zip(firsts, firsts[1:])]
-        starts_crowded = bool(gaps) and min(gaps) / ((hi_ - lo_) or 1) * (h - 0.65) < (S["label"] + 2) * 1.6 / 72
+        starts_crowded = not fan and bool(gaps) and min(gaps) / ((hi_ - lo_) or 1) * (h - 0.65) < (S["label"] + 2) * 1.6 / 72
     for si, (s_spec, s_obj) in enumerate(zip(series, plot.series)):
         base = colors[si]
         if ctype == "line":
             on = s_spec["name"] in highlight or not multi
-            s_obj.format.line.color.rgb = rgb(t["highlight"] if not multi else base)
+            s_obj.format.line.color.rgb = rgb(base if multi else t["highlight"] if highlight else t["primary"])
             s_obj.format.line.width = Pt(2.75 if on else 2)
             s_obj.smooth = False
             from pptx.enum.chart import XL_MARKER_STYLE
             s_obj.marker.style = XL_MARKER_STYLE.NONE
         else:
             _fill(s_obj.format, base)
+            if ctype in ("stacked_column", "stacked_100"):  # a hairline keeps neighbouring shades apart
+                s_obj.format.line.color.rgb = rgb(t["white"])
+                s_obj.format.line.width = Pt(0.75)
         s_obj.invert_if_negative = False
         for pi, p in enumerate(s_spec["points"]):
             pt = s_obj.points[pi]
             cat = cats[pi]
+            level = s_spec["name"] in flat
+            ahead = fc is not None and pi >= fc and not level
+            if ctype == "line" and fc is not None:  # the segment that ends at this point: solid history, dashed forecast
+                ln_ = pt.format.line
+                ln_.color.rgb = rgb(t["primary"] if fan and not ahead and not level else base if multi else t["highlight"] if highlight else t["primary"])
+                ln_.width = Pt(1.25 if level else 2.75 if on or (fan and not ahead) else 2)
+                if ahead:
+                    ln_.dash_style = MSO_LINE_DASH_STYLE.DASH
+                pt.marker.style = XL_MARKER_STYLE.NONE
             is_bench = bench is not None and pi == len(cats) - 1 and cat == bench["label"]
             if ctype != "line":
                 if p.get("placeholder"):
@@ -971,9 +1152,15 @@ def chart(c, spec, slide, body, box):
                     _fill(pt.format, None, dash_line=t["gray_dark"])
                 elif not multi and cat in highlight:
                     _fill(pt.format, t["highlight"])
+                elif not multi and cat in body.get("compare", []):  # what the title holds the highlight against
+                    _fill(pt.format, t["primary"])
+                elif not multi and ahead:  # light with a dashed edge; an empty dashed bar means "value not known"
+                    _fill(pt.format, tint(t["other_bars"], 0.65), dash_line=t["gray_dark"])
+            if pi == 0 and (level or fan and s_spec is not cases[0]):
+                continue  # the scenarios share their history: label it once
             if ctype == "line" and pi not in (0, len(s_spec["points"]) - 1):
                 continue
-            if ctype == "line" and multi and pi == len(s_spec["points"]) - 1:
+            if ends and pi == len(s_spec["points"]) - 1:
                 continue  # drawn below as end labels pushed apart, so close endings do not overlap
             if ctype == "line" and multi and pi == 0 and starts_crowded:
                 continue  # start values too close to label apart; the end labels and the table carry the numbers
@@ -997,13 +1184,24 @@ def chart(c, spec, slide, body, box):
             stacked = ctype in ("stacked_column", "stacked_100")
             on_dark = stacked and _luma(base) < 0.55
             run.font.color.rgb = rgb(t["white"] if on_dark else (t["placeholder"] if p.get("placeholder") else t["title"]))
+            if cat in highlight and not multi and ctype != "line" and abs(spec.value(p) or 0) < 0.02 * max([abs(v_) for v_ in known] or [0]):
+                run.font.color.rgb = rgb(t["highlight"])  # the bar is too small to show its colour
             if ctype == "line":
                 dl.position = XL_LABEL_POSITION.RIGHT if pi else XL_LABEL_POSITION.LEFT
             else:
                 dl.position = XL_LABEL_POSITION.CENTER if stacked else XL_LABEL_POSITION.OUTSIDE_END
+                v_, b_ = spec.value(p), spec.value(bench_line["point"]) if bench_line and ctype == "column" else None
+                if v_ and b_ and v_ <= b_:  # at or just under the dashed line: the label would sit on it
+                    per = ch.value_axis.maximum_scale / (h * bench_lh)  # _bench_line pins the plot to this share of the height
+                    if (b_ - v_) / per < label_size * 1.2 / 72 + 0.14 and v_ / per > 0.4:
+                        dl.position = XL_LABEL_POSITION.INSIDE_END
+                        tucked.add(pi)
+                        bar_ = base if multi else t["highlight"] if cat in highlight else t["primary"] if cat in body.get("compare", []) else base
+                        run.font.color.rgb = rgb(t["white"] if _luma(bar_) < 0.55 else t["title"])
     if ctype == "line":
         n_cat = len(cats)
-        slot_ = (w - (1.9 if multi else 0)) * 0.92 / max(n_cat, 1)
+        pills = any(g["series"] for g in growth)
+        slot_ = (w - (1.9 if multi else 0.9 if ends else 0) - (GROWTH_W if pills else 0)) * 0.92 / max(n_cat, 1)
         widest = max(measure.width_pt(str(cn), t["font_body"], S["label"] + 1) for cn in cats) / 72 + 0.12
         if widest > slot_:  # too many points for every name: label every k-th one
             skip = math.ceil(widest / slot_)
@@ -1019,13 +1217,225 @@ def chart(c, spec, slide, body, box):
             if nm is not None:
                 ca_.remove(el)
                 nm.addprevious(el)
-        if multi:
-            _line_end_labels(c, spec, ch, (x, y, w, h), series, unit, nf, highlight, colors)
+        if ends:
+            cols_ = colors if multi else [t["highlight"] if highlight else t["primary"]]
+            at_ = _line_end_labels(c, spec, ch, (x, y, w, h), series, unit, nf, highlight, cols_, growth)
+            if at_ and fc is not None and (fan or len(cases) == 1 or not multi):
+                _last_actual(c, at_, [spec.value(p) for p in (cases or series)[0]["points"]], fc, unit, nf)
     if body.get("marks") or body.get("outline"):
         _chart_marks(c, spec, slide, body, ch, (x, y, w, h), cats, series, unit, nf, label_size, name_size,
                      gap if gap is not None else 45, horiz, multi, bool(bench_line))
+    if not horiz and ctype != "line":
+        name_h = max(measure.lines(str(cn), slot * 0.96, fam, name_size) for cn in cats) * name_size * 1.25 / 72 + 0.16
+    if not bench_line and (named or growth and ctype == "column" and not multi):
+        _growth_columns(c, spec, gf, (x, y, w, h), series, unit, nf, growth, colors, highlight, label_size, name_h, names_w, side, named, under)
+    elif ctype == "column" and not multi:
+        vs = [spec.value(p) for p in series[0]["points"]]
+        tag = label_size * 1.2 / 72 + 0.08
+        if body.get("gap"):
+            _gap(c, spec, slide, body, gf, (x, y, w, h), vs, name_h)
+        else:
+            _focus(c, spec, slide, body, gf, (x, y, w, h), cats, [(min(v or 0, 0), max(v or 0, 0)) for v in vs],
+                   [tag if (v or 0) >= 0 and i not in tucked else 0 for i, v in enumerate(vs)], name_h,
+                   (x + w * 0.03, y + h * 0.1, w * 0.94, h * bench_lh) if bench_line else None)
+    if fc is not None and _plot_area(gf) is None:  # the divider needs to know where the columns are
+        top_ = 0.42 if ch.has_legend else 0.05
+        _pin_plot(ch, 0.1 / w, top_ / h, (w - 0.2) / w, (h - top_ - name_h) / h)
     _no_invert(ch)
     return gf
+
+
+GROWTH_W = 1.1  # column of growth pills beside the names at the right, where they do not fit under the names
+RATE_W = 1.1  # least width of the names when the pills stand under them: room for the header
+
+
+def _rate_h(name, w, size):
+    """Height of a name with its growth pill under it."""
+    return _est_h(name, w, size, 1.0, bold=True) + 0.04 + 0.34
+
+
+def _rate_header(c, x, y, growth, under):
+    what, span = _growth_header(growth).split(", ", 1)
+    c.text(x, y, RATE_W if under else GROWTH_W, 0.4, [what + ",", span] if under else f"{what}, {span}",
+           size=S["label"] - 1, color=c.t["muted"], align="l" if under else "c", line_spacing=1.0)
+
+
+def _named_rate(c, x, top, w, h, name, size, g, fill, under):
+    """A name (text or runs) with its growth pill: under it, or in the column beside it."""
+    t = c.t
+    nh = h - 0.34 if g and under else h
+    c.text(x, top, w, nh, name, size=size, anchor="m", line_spacing=1.0)
+    if g:
+        ink = t["white"] if _luma(fill) < 0.55 else t["title"]
+        pw = max(0.6, measure.width_pt(g["text"], t["font_body"], S["label"] + 1, True) / 72 + 0.28) if under else 0.78
+        _pill(c, x + pw / 2 if under else x + w + GROWTH_W / 2, top + h - 0.15 if under else top + h / 2, g["text"], fill, ink, pw)
+
+
+def _years(a, b):
+    """Years between two category names ('2021', 'FY2025', '2028F'), or None when they carry no year."""
+    ya, yb = (re.search(r"(?:19|20)\d\d", str(n)) for n in (a, b))
+    return int(yb.group(0)) - int(ya.group(0)) if ya and yb else None
+
+
+def _growth_entries(spec, body):
+    """body.growth with the index of both ends and the text of each rate. Whole percent, unless that hides a
+    difference between the rates or turns one into zero."""
+    cats = body.get("categories") or []
+    out = [dict(g, i=cats.index(g["from"]), j=cats.index(g["to"]), series=g.get("series"), annual=g.get("basis", "annual") == "annual")
+           for g in body.get("growth") or [] if g["from"] in cats and g["to"] in cats and cats.index(g["from"]) < cats.index(g["to"])]
+    vals = [spec.value(g["point"]) for g in out]
+    known = {round(v, 4) for v in vals if v is not None}
+    whole = {half_up(v * 100, 0) for v in known}
+    vf = "0%" if len(whole) == len(known) and not any(v and half_up(v * 100, 0) == 0 for v in known) else "0.0%"
+    for g, v in zip(out, vals):
+        dec = (spec.dpoint(g["point"]) or {}).get("decimals")
+        small = v is not None and abs(v) < 0.1 and abs(v * 100 - float(half_up(v * 100, 0))) >= 0.25  # 3.5% must not read 4%
+        own = ("0." + "0" * dec if dec else "0") + "%" if dec is not None else "0.0%" if small else vf
+        g["text"] = fmt(v, "%", own, signed=True) if v is not None else "?%"
+    return out
+
+
+def _growth_header(growth):
+    g = next(g for g in growth if g["series"])
+    ya, yb = (re.search(r"(?:19|20)\d\d", g[k]) for k in ("from", "to"))
+    if ya and yb:
+        ya, yb = ya.group(0), yb.group(0)
+        span = f"{ya}–{yb[2:] if ya[:2] == yb[:2] else yb}"
+    else:
+        span = f"{g['from']}–{g['to']}"
+    return ("Growth a year, " if g["annual"] else "Growth, ") + span
+
+
+def _pill(c, cx, cy, txt, fill, ink, w=None):
+    size = S["label"] + 1
+    w = w or measure.width_pt(txt, c.t["font_body"], size, True) / 72 + 0.34
+    pill = c.rect(cx - w / 2, cy - 0.15, w, 0.3, fill=fill, radius=0.15)
+    for m_ in ("margin_left", "margin_right", "margin_top", "margin_bottom"):
+        setattr(pill.text_frame, m_, 0)
+    pill.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+    c.label_in(pill, txt, size=size, bold=True, color=ink)
+    return pill
+
+
+def _plot_area(gf):
+    """Inner plot area in inches when it is fixed, else None."""
+    ml = gf.chart._chartSpace.chart.plotArea.find(qn("c:layout") + "/" + qn("c:manualLayout"))
+    if ml is None:
+        return None
+    fx, fy, fw, fh = (float(ml.find(qn("c:" + k)).get("val")) for k in "xywh")
+    x, y, w, h = (v / 914400 for v in (gf.left, gf.top, gf.width, gf.height))
+    return x + fx * w, y + fy * h, fw * w, fh * h
+
+
+def _divider(c, gf, at, n, y, line):
+    """Dashed vertical line between the last actual and the first forecast period, named on both sides."""
+    t = c.t
+    px, py, pw, ph = _plot_area(gf)
+    x = px + (at - (0.5 if line else 0)) * pw / n  # a line changes at its last actual point, columns between two bars
+    for a, b in [(y, y + 0.22), (py, py + ph)] if gf.chart.has_legend else [(y, py + ph)]:  # not through the legend
+        ln = c.line(x, a, x, b, color=t["gray_dark"], weight=1, dash=True)
+        ln.name = "forecast divider"
+        etree.SubElement(ln._element.spPr, qn("a:effectLst"))
+        gf._element.addprevious(ln._element)
+    c.text(x - 1.3, y, 1.2, 0.22, "Actual", size=S["label"], color=t["muted"], align="r")
+    c.text(x + 0.1, y, 1.2, 0.22, "Forecast", size=S["label"], color=t["muted"])
+
+
+def _last_actual(c, to_xy, vals, fc, unit, nf):
+    """Value of the last actual point, left of the divider and on the side the line does not come from."""
+    v, prev = vals[fc - 1], vals[fc - 2] if fc > 1 else None
+    if v is None or fc < 2:
+        return
+    px, py = to_xy(fc - 1, v)
+    size = S["label"] + 2
+    hh = size * 1.25 / 72
+    c.text(px - 1.1, py + 0.06 if prev is not None and prev > v else py - 0.06 - hh, 1.02, hh, fmt(v, unit, nf), size=size, bold=True, color=c.t["title"], align="r")
+
+
+def _spread(items, hi, gap=0.04):
+    """Push labels [top, height, ...] apart downwards, then back up from hi when the last one ends below it."""
+    items.sort(key=lambda it: it[0])
+    for a, b in zip(items, items[1:]):
+        b[0] = max(b[0], a[0] + a[1] + gap)
+    for k in range(len(items) - 1, -1, -1):
+        items[k][0] = min(items[k][0], (items[k + 1][0] - gap if k + 1 < len(items) else hi) - items[k][1])
+
+
+def _growth_columns(c, spec, gf, box, series, unit, nf, growth, colors, highlight, label_size, name_h, names_w, side, named, under=False):
+    """Growth on columns. Rates of the whole column: a diagonal arrow over the columns with the rate on it, lifted
+    until it clears every bar and label on its way. Rates of a layer: a pill beside the layer's name at the right."""
+    x, y, w, h = box
+    t, ch = c.t, gf.chart
+    n = len(series[0]["points"])
+    vals = [[spec.value(p) for p in s_["points"]] for s_ in series]
+    sums = [sum(v) for v in zip(*(s_.values for s_ in ch.plots[0].series))]  # as drawn: stand-ins where a value is not known yet
+    shown = [sums[i] if all(v[i] is not None for v in vals) else None for i in range(n)]
+    ch.value_axis.minimum_scale = 0
+    hi = ch.value_axis.maximum_scale = max(sums + [1e-9]) if any(sums) else ch.value_axis.maximum_scale or 1
+    arrows = [g for g in growth if not g["series"]]
+    lab = label_size * 1.2 / 72 + 0.08
+    texts = [fmt(v, unit, nf) for v in shown]
+    lab_w = [measure.width_pt(tx, t["font_body"], label_size, True) / 72 + 0.06 for tx in texts]
+    px, pw = x + 0.1, w - 0.2 - side
+    slot = pw / n
+    mid = lambda i: px + (i + 0.5) * slot
+    plans = []
+    for head in [lab + 0.06 + k * 0.08 for k in range(24)]:
+        py, ph = y + head, h - head - name_h
+        top = [py + ph * (1 - max(v, 0) / hi) - lab for v in sums]
+        plans = []
+        for g in arrows:
+            i, j = g["i"], g["j"]
+            txt = g["text"] + (" a year" if g["annual"] else "")
+            half = (measure.width_pt(txt, t["font_body"], S["label"] + 1, True) / 72 + 0.34) / 2
+            xa = mid(i) + (0.12 if any(o["j"] == i for o in arrows) else 0)
+            xb = mid(j) - (0.12 if any(o["i"] == j for o in arrows) else 0)
+            ya, yb = top[i] - 0.1, top[j] - 0.1
+            at = lambda q: ya + (yb - ya) * (q - xa) / (xb - xa)
+            lift = 0
+            for k in range(i, j + 1):
+                for q in (mid(k) - lab_w[k] / 2, mid(k) + lab_w[k] / 2):
+                    if xa <= q <= xb:
+                        lift = max(lift, at(q) - (top[k] - 0.06))
+            best = None
+            for f in (0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65):  # the pill slides along the arrow to where it needs least room
+                cx = xa + f * (xb - xa)
+                need = max([lift] + [at(cx) + 0.15 - (top[k] - 0.04) for k in range(n) if abs(mid(k) - cx) < half + 0.05 + lab_w[k] / 2])
+                if best is None or need < best[0] - 0.02:
+                    best = (need, cx)
+            lift, cx = best
+            plans.append((g, txt, [(xa, ya - lift), (xb, yb - lift)], cx, at(cx) - lift))
+        if min([y + 1] + [min(p[0][1], p[1][1], cy - 0.15) for _, _, p, _, cy in plans]) >= y:
+            break
+    _pin_plot(ch, (px - x) / w, (py - y) / h, pw / w, ph / h)
+    if named:
+        for i, tx in enumerate(texts):
+            if shown[i]:
+                c.text(mid(i) - slot / 2, top[i] + 0.04, slot, lab - 0.06, tx, size=label_size, bold=True, color=t["title"], align="c", anchor="b")
+    for g, txt, pts, cx, cy in plans:
+        col = t["highlight"] if g.get("highlight") else t["primary"]
+        _leader(c, pts, color=col, weight=1.75, arrow=True)
+        _pill(c, cx, cy, txt, col, t["white"])
+    if not named:
+        return
+    size, lx, base, items = S["label"] + 1, px + pw + 0.15, 0, []
+    for s_, v, col in zip(series, [s_.values for s_ in ch.plots[0].series], colors):
+        val = v[-1]
+        hh = _est_h(s_["name"], names_w, size, 1.0, bold=True) + 0.04
+        if any(g["series"] == s_["name"] for g in growth):
+            hh = _rate_h(s_["name"], names_w, size) if under else max(hh, 0.32)
+        items.append([py + ph * (1 - (base + val / 2) / hi) - hh / 2, hh, s_["name"], col])
+        base += val
+    if len(arrows) < len(growth):
+        for it in items:
+            it[0] = max(it[0], y + 0.44)  # under the header of the rates
+    _spread(items, py + ph)
+    for top_, hh, name, col in items:
+        on = name in highlight
+        _named_rate(c, lx, top_, names_w, hh, [[(name, {"bold": on, "color": t["highlight"] if on else t["title"]})]], size,
+                    next((g for g in growth if g["series"] == name), None), col, under)
+    if any(g["series"] for g in growth):
+        _rate_header(c, lx if under else lx + names_w, y, growth, under)
 
 
 def stacked_area(c, spec, slide, body, box):
@@ -1052,7 +1462,7 @@ def stacked_area(c, spec, slide, body, box):
     ch.value_axis.minimum_scale = 0
     ch.value_axis.maximum_scale = vmax
     highlight = set(body.get("highlight", []))
-    colors = series_colors(t, [s["name"] for s in series], highlight)
+    colors = series_colors(t, [s["name"] for s in series], highlight, compare=body.get("compare", []), stack=True)
     for s_obj, col in zip(ch.plots[0].series, colors):
         _fill(s_obj.format, col)
         s_obj.format.line.color.rgb = rgb(t["white"])
@@ -1082,8 +1492,9 @@ def stacked_area(c, spec, slide, body, box):
     return gf
 
 
-def _line_end_labels(c, spec, ch, box, series, unit, nf, highlight, colors):
-    """Name each line at its end with its last value; labels that would overlap are pushed apart (F8)."""
+def _line_end_labels(c, spec, ch, box, series, unit, nf, highlight, colors, growth=()):
+    """Name each line at its end with its last value; labels that would overlap are pushed apart (F8). Growth rates
+    stand beside them as pills in the colour of the line. Returns a function from (index, value) to a place on the slide."""
     x, y, w, h = box
     t = c.t
     vals = [spec.value(p) for s_ in series for p in s_["points"] if spec.value(p) is not None]
@@ -1091,27 +1502,47 @@ def _line_end_labels(c, spec, ch, box, series, unit, nf, highlight, colors):
         return
     lo, hi, _ = _nice_axis(vals, pad=0.06)
     ch.value_axis.minimum_scale, ch.value_axis.maximum_scale = lo, hi
-    lab_w = 1.8
-    px, py, pw, ph = x + 0.25, y + 0.2, w - lab_w - 0.35, h - 0.2 - 0.45
-    _pin_plot(ch, (px - x) / w, (py - y) / h, pw / w, ph / h)
-    size = S["label"] + 1
+    lone, rates = len(series) == 1, {g["series"] or series[0]["name"]: g for g in growth}
+    lab_w, head = 0.8 if lone else 1.8, 0.5 if rates else 0.2
+    size, under = S["label"] + 1, bool(rates)
+    py, ph = y + head, h - head - 0.45
     items = []
     for s_, col in zip(series, colors):
         last = spec.value(s_["points"][-1]) if s_["points"] else None
         if last is None:
             continue
         val_ = fmt(last, unit, nf if nf != "#,##0.0" else None)
-        txt = [[(s_["name"] + "  ", {"color": col if col != t["other_bars"] else t["text"], "bold": s_["name"] in highlight}),
+        name = "" if lone else s_["name"] + "  "  # a lone line is named by the unit line
+        txt = [[(name, {"color": col if col != t["other_bars"] else t["text"], "bold": s_["name"] in highlight}),
                 (val_, {"bold": True, "color": t["title"]})]]
-        lh = _est_h(s_["name"] + "  " + val_, lab_w - 0.1, size, 1.05, bold=True) + 0.04
-        items.append([py + ph - (last - lo) / ((hi - lo) or 1) * ph - lh / 2, lh, txt])
-    items.sort(key=lambda it: it[0])
-    for k in range(1, len(items)):  # push down any label that would overlap the one above
-        prev = items[k - 1]
-        if items[k][0] < prev[0] + prev[1] + 0.04:
-            items[k][0] = prev[0] + prev[1] + 0.04
-    for top, lh, txt in items:
-        c.text(px + pw + 0.12, top, lab_w, lh, txt, size=size, line_spacing=1.0, anchor="m")
+        lh = _est_h(name + val_, lab_w - 0.1, size, 1.05, bold=True) + 0.04
+        items.append([py + ph - (last - lo) / ((hi - lo) or 1) * ph, lh, txt, s_["name"], col])
+
+    def place(under):  # labels centred on the line ends; one that would overlap the label above moves down
+        out = []
+        for at, lh, *rest in sorted(items, key=lambda it: it[0]):
+            rated = rest[1] in rates
+            hh = lh + 0.34 if rated and under else max(lh, 0.32) if rated else lh
+            top = at - (lh if under else hh) / 2  # the name stays at the line's end, the pill hangs under it
+            if out:
+                top = max(top, out[-1][0] + out[-1][1] + 0.04)
+            elif under:
+                top = max(top, y + 0.42)
+            out.append([top, hh, *rest, at - (lh if under else hh) / 2])
+        return out
+    if under:
+        spots = place(True)
+        under = max(abs(it[0] - it[-1]) for it in spots) < 0.45 and spots[-1][0] + spots[-1][1] < y + h
+    spots = place(under)
+    pw = w - lab_w - 0.35 - (GROWTH_W if rates and not under else 0.2 if rates and lone else 0)
+    px = x + 0.25
+    _pin_plot(ch, (px - x) / w, (py - y) / h, pw / w, ph / h)
+    for top, hh, txt, name, col, _ in spots:
+        _named_rate(c, px + pw + 0.12, top, lab_w - (0.1 if rates else 0), hh, txt, size, rates.get(name), col, under)
+    if rates:
+        _rate_header(c, px + pw + (0.12 if under else 0.1 + lab_w), y, [dict(g, series=k) for k, g in rates.items()], under)
+    n = len(series[0]["points"])
+    return lambda i, v: (px + (i + 0.5) * pw / n, py + ph - (v - lo) / ((hi - lo) or 1) * ph)
 
 
 def _pin_plot(ch, fx, fy, fw, fh):
@@ -1131,7 +1562,7 @@ def _pin_plot(ch, fx, fy, fw, fh):
 
 def _mark_dot(c, cx, cy, n, d=0.3):
     t = c.t
-    dot = c.rect(cx - d / 2, cy - d / 2, d, d, fill=t["highlight"], shape=MSO_SHAPE.OVAL)
+    dot = c.rect(cx - d / 2, cy - d / 2, d, d, fill=t["primary"], shape=MSO_SHAPE.OVAL)
     for side in ("margin_top", "margin_bottom", "margin_left", "margin_right"):
         setattr(dot.text_frame, side, 0)
     dot.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
@@ -1224,6 +1655,194 @@ def _chart_marks(c, spec, slide, body, ch, box, cats, series, unit, nf, label_si
                    align="l" if horiz else "c")
 
 
+def _mentions(name, text):
+    """Is a bar named in a piece of sidebar text? 'Q1: fewest hours' matches the lead-in 'Fewest hours:', and
+    'Pricing' matches 'comes from pricing'. Words count by their first five letters (promotion, promotional), those with digits in full (FY2026, FY2027)."""
+    words = lambda s_: {w_ if re.search(r"\d", w_) else w_[:5] for w_ in re.findall(r"\w+", s_.lower())} - {"the", "a", "an", "of", "and", "to", "in", "on", "if", "for"}
+    n, lead = words(name), words(text.split("**")[1]) if text.startswith("**") and text.count("**") > 1 else None
+    return bool(n) and (n <= (words(text) if lead is None else lead) or bool(lead) and lead <= n)
+
+
+def _linked(slide, spec):
+    """Names of the highlighted bars when a line joins them to the sidebar: the sidebar takes every one of them up
+    again (header, big-number caption, bullet lead-in or row label, or a bar's value), or focus.link asks for it."""
+    b = slide.get("body") or {}
+    if b.get("kind") != "chart" or b.get("chart_type") not in ("column", "waterfall") or len(b["series"]) != 1 or b.get("marks") \
+            or b.get("outline") or (slide.get("layout") or {}).get("variant") != "takeaway_sidebar":
+        return []
+    cats, sb = b["categories"], slide["layout"].get("sidebar") or {}
+    idx = [i for i, cn in enumerate(cats) if cn in (b.get("highlight") or [])]
+    if not idx or idx[-1] - idx[0] != len(idx) - 1:
+        return []
+    names = [cats[i] for i in idx]
+    if (b.get("focus") or {}).get("link"):
+        return names
+    if len(cats) < 3 or idx[-1] == len(cats) - 1:
+        return []  # nothing to shade: the last bar already sits next to the sidebar
+    texts = [sb.get("header") or "", sb.get("caption") or ""] + (sb.get("bullets") or []) + [r_["label"] for r_ in sb.get("rows") or []]
+    vals = {cats[i]: dp_fmt(spec, b["series"][0]["points"][i], b.get("value_format")) for i in idx}
+    return names if all(any(_mentions(nm, tx) or (len(vals[nm]) > 2 and vals[nm] in tx) for tx in texts) for nm in names) else []
+
+
+def _leader(c, pts, color=None, weight=1, arrow=False):
+    """Thin accent line through pts, with a dot at its start (the exhibit end), or an arrowhead at its end."""
+    fb = c.slide.shapes.build_freeform(Inches(pts[0][0]), Inches(pts[0][1]))
+    fb.add_line_segments([(Inches(a), Inches(b)) for a, b in pts[1:]], close=False)
+    ln = fb.convert_to_shape()
+    ln.name = "growth arrow" if arrow else "leader"
+    ln.fill.background()
+    ln.line.color.rgb = rgb(color or c.t["highlight"])
+    ln.line.width = Pt(weight)
+    etree.SubElement(ln.line._get_or_add_ln(), qn("a:tailEnd" if arrow else "a:headEnd"), type="triangle" if arrow else "oval", w="med", len="med")
+    etree.SubElement(ln._element.spPr, qn("a:effectLst"))  # no theme shadow
+
+
+def _route(x0, starts, walls, limits, panel, avoid=None):
+    """Path from the highlighted bar to the heavy edge of the sidebar: of every path with one rise, one hop and one
+    drop that stays clear of the columns on its way, the shortest with the fewest bends.
+    starts: heights it may leave the bar at; walls: x between the columns, the last one in the gutter;
+    limits: for each column on the way, the lowest height that passes over it and its label;
+    panel: (x, middle, height) of the edge, reached at the middle, or near it when that saves a bend."""
+    px, yc, ph = panel
+    m, best = len(limits), None
+    for a in starts:
+        for i in range(m + 1):
+            if any(a > v for v in limits[:i]):
+                break
+            for j in range(i, m + 1):
+                hop = min(limits[i:j] or [a])
+                for b in {yc, a, hop}:
+                    if abs(b - yc) > ph * 0.1 or any(b > v for v in limits[j:]):
+                        continue
+                    top = a if a <= hop else b if b <= hop else hop
+                    pts = [(x0, a), (walls[i], a), (walls[i], top), (walls[j], top), (walls[j], b), (px, b)]
+                    path = [p for k, p in enumerate(pts) if k == 0 or p != pts[k - 1]]
+                    path = [p for k, p in enumerate(path) if k in (0, len(path) - 1)
+                            or not (path[k - 1][0] == p[0] == path[k + 1][0] or path[k - 1][1] == p[1] == path[k + 1][1])]
+                    legs = list(zip(path, path[1:]))
+                    cost = sum(abs(p[0] - q[0]) + abs(p[1] - q[1]) for p, q in legs) + 0.35 * len(legs) + abs(b - yc)
+                    if avoid is not None and any(p[1] == q[1] and abs(p[1] - avoid) < 0.08 for p, q in legs):
+                        cost += 5  # not along the benchmark line
+                    if best is None or cost < best[0]:
+                        best = (cost, path)
+    return best and best[1]
+
+
+class _NoRoom(Exception):
+    """The focus note has no free space on the chart: chart() draws it again with a strip for the note on top."""
+
+
+def _focus(c, spec, slide, body, gf, box, cats, spans, tags, name_h, plot=None):
+    """Shade the highlighted columns when they are not the last ones, and join them to their explanation: the
+    sidebar when it takes them up again (_linked), else a short note on the chart (focus.note). spans: lo..hi of each column on the value
+    axis; tags: height in inches of a label above each column; plot: inner plot area when it is already fixed."""
+    x, y, w, h = box
+    t, n = c.t, len(cats)
+    idx = [i for i, cn in enumerate(cats) if cn in (body.get("highlight") or [])]
+    f = body.get("focus") or {}
+    va = gf.chart.value_axis
+    if not idx or idx[-1] - idx[0] != len(idx) - 1 or body.get("marks") or body.get("outline") or va.maximum_scale is None:
+        return
+    band = n > 2 and idx[-1] < n - 1
+    main = body["series"] is (slide.get("body") or {}).get("series")
+    link = main and bool(_linked(slide, spec))
+    note = f.get("note") if not link else None
+    if link and f.get("note"):
+        SIDEBAR_WARN.append(f"slide {slide.get('id')}: the sidebar already takes up the highlighted bars, so a line joins them to it and "
+                            "focus.note is not drawn; remove it")
+    elif band and not link and not note:
+        SIDEBAR_WARN.append(f"slide {slide.get('id')}: nothing says why {', '.join(cats[i] for i in idx)} is shaded; add focus.note (under 10 "
+                            "words, a new fact), or start a sidebar bullet with the bar's name")
+    if not (band or link or note):
+        return
+    lo, hi = va.minimum_scale or 0, va.maximum_scale
+    size, spot = S["label"] + 1, None
+    for head in ([0.05, 0.15, 0.3, 0.45, 0.6] if plot is None else [0]):  # more room over the columns until the line or note is clear
+        px, py, pw, ph = plot or (x + 0.1, y + head, w - 0.2, h - head - name_h)
+        slot = pw / n
+        top = [py + ph * (hi - max(b, 0)) / (hi - lo) - tg for (_, b), tg in zip(spans, tags)]
+        if plot is None and min(top) < y and head < 0.6:
+            continue  # a value label would run out of the chart
+        x0, x1 = px + idx[0] * slot + 0.02, px + (idx[-1] + 1) * slot - 0.02
+        if link:
+            b0, b1 = (py + ph * (hi - v) / (hi - lo) for v in reversed(spans[idx[-1]]))
+            limits = [v - 0.1 for v in top[idx[-1] + 1:]]
+            gx = G["slide_w"] - G["margin"] - G["sidebar_w"]
+            side = slot / 2 * (1 - 1 / (1 + gf.chart.plots[0].gap_width / 100))  # from a bar to the edge of its slot
+            bx = x1 if band else x1 - side + 0.09  # from the edge of the shading; a last bar has none
+            c.link = (bx, [(b0 + b1) / 2, min(b1, b0 + 0.3)] + [v for v in limits if b0 - 0.15 <= v <= b1], (b0, b1),
+                      [px + k * slot + (side * 0.6 if k == idx[-1] + 1 else 0) for k in range(idx[-1] + 1, n)] + [gx - 0.2], limits)
+            if min(limits or [y + h]) >= y + 0.08:
+                break
+        elif note and body.get("_strip"):
+            break
+        elif note:
+            for side in (1, -1):  # right of the columns first, then left
+                for k in range(n - 1 - idx[-1] if side > 0 else idx[0], 0, -1):
+                    near = range(idx[-1] + 1, idx[-1] + 1 + k) if side > 0 else range(idx[0] - k, idx[0])
+                    nw = min(k * slot - 0.38, 2.8)
+                    nh = _est_h(note, nw, size, 1.05) if nw >= 1.1 else 99
+                    if y + 0.1 + nh <= min([top[i] for i in near] + ([c.bench_y - 0.3] if plot else [])) - 0.05:  # clear of the benchmark label too
+                        spot = (side, nw, nh)
+                        break
+                if spot:
+                    break
+            if spot:
+                break
+        else:
+            break
+    if note and not spot and not body.get("_strip"):
+        raise _NoRoom
+    if plot is None:
+        _pin_plot(gf.chart, (px - x) / w, (py - y) / h, pw / w, ph / h)
+    if band:
+        shade = c.rect(x0, y, x1 - x0, h if plot is None else min(h, py + ph + name_h - y), fill=tint(t["highlight"]))
+        gf._element.addprevious(shade._element)  # behind the chart
+    runs = [(p_, {"bold": k % 2 == 1, "color": t["highlight"] if k % 2 else t["title"]}) for k, p_ in enumerate((note or "").split("**")) if p_]
+    if link:
+        pass  # drawn with the sidebar, whose edge it ends on
+    elif note and body.get("_strip"):  # above the chart, centred on the bars
+        nw = min(w, 4.4, sum(measure.width_pt(a, t["font_body"], size, b["bold"]) for a, b in runs) / 72 + 0.1)
+        nh, mid = body["_strip"] - 0.24, (x0 + x1) / 2
+        c.text(min(max(x, mid - nw / 2), x + w - nw), y - body["_strip"], nw, nh, [runs], size=size, line_spacing=1.05, align="c")
+        if band:
+            _leader(c, [(mid, y), (mid, y - 0.2)])
+        else:  # no shading to touch: the line comes down to the bar's value
+            mid = px + (idx[0] + 0.5) * slot
+            _leader(c, [(mid, max(y, top[idx[0]] - 0.04)), (mid, y - 0.2)])
+    elif spot:
+        side, nw, nh = spot
+        edge = x1 if side > 0 else x0
+        ly, k = y + 0.1 + size * 0.6 / 72, idx[-1] if side > 0 else idx[0]
+        start = [(edge, ly)]
+        if not band and top[k] - 0.04 - ly >= 0.08:  # no shading to touch: down to the bar's value
+            mid = px + (k + 0.5) * slot
+            start = [(mid, top[k] - 0.04), (mid, ly)]
+        _leader(c, start + [(edge + side * 0.28, ly)])
+        c.text(edge + 0.34 if side > 0 else edge - 0.34 - nw, y + 0.1, nw, nh, [runs], size=size, line_spacing=1.05, align="l" if side > 0 else "r")
+
+
+def _gap(c, spec, slide, body, gf, box, vals, name_h):
+    """Two columns whose difference is the title's conclusion: a stepped line joins their tops and carries the accent."""
+    x, y, w, h = box
+    t = c.t
+    hi = gf.chart.value_axis.maximum_scale
+    if len(vals) != 2 or None in vals or min(vals) < 0 or not hi or not spec.dpoint(body["gap"]):
+        SIDEBAR_WARN.append(f"slide {slide.get('id')}: gap needs two columns with known values, none below zero")
+        return
+    hi = gf.chart.value_axis.maximum_scale = max(vals)
+    px, py, pw, ph = x + 0.1, y + 0.34, w - 0.2, h - 0.34 - name_h  # the taller value sits above the plot
+    _pin_plot(gf.chart, (px - x) / w, (py - y) / h, pw / w, ph / h)
+    half = pw / 4 / (1 + gf.chart.plots[0].gap_width / 100)
+    ya, yb = (py + ph * (1 - v / hi) for v in vals)
+    mid = px + pw / 2
+    for a in ((px + pw / 4 + half, ya, mid, ya), (mid, ya, mid, yb), (mid, yb, px + pw * 3 / 4 - half, yb)):
+        ln = c.line(*a, color=t["highlight"], weight=1.25)
+        etree.SubElement(ln._element.spPr, qn("a:effectLst"))
+    txt = dp_fmt(spec, body["gap"], signed=spec.dpoint(body["gap"]).get("unit") != "x")
+    _pill(c, mid, (ya + yb) / 2, txt, t["highlight"], t["white"])
+
+
 def _luma(hex_):
     h = hex_.lstrip("#")
     r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
@@ -1236,22 +1855,45 @@ def _mix(a, b, f):
     return "#%02X%02X%02X" % tuple(round(int(a[i:i + 2], 16) * (1 - f) + int(b[i:i + 2], 16) * f) for i in (0, 2, 4))
 
 
-def series_colors(t, names, highlight, line=False):
+def neutral_shades(t):
+    """Four shades for categories that are only told apart, not emphasised: the accent stays free for A-02."""
+    return [t["primary"], tint_of(t["primary"], 0.45), t["other_bars"], tint_of(t["other_bars"], 0.5)]
+
+
+def exhibit_has_accent(body):
+    """Does the exhibit already use the accent? Then nothing beside it repeats the colour (A-02)."""
+    if isinstance(body, dict):
+        return any((k in ("highlight", "emphasis", "gap") and bool(v)) or exhibit_has_accent(v) for k, v in body.items())
+    return isinstance(body, list) and any(exhibit_has_accent(v) for v in body)
+
+
+def series_colors(t, names, highlight, line=False, compare=(), stack=False):
     """One color per series, all distinguishable: highlighted series take shades of the accent,
-    the rest a gray ramp (dark to light; lines skip the lightest, which vanish on white)."""
+    the one the title compares them with takes the primary colour (gray < primary < accent), the rest a gray ramp
+    (dark to light; lines skip the lightest, which vanish on white)."""
     hl_pool = [t["highlight"], _mix(t["highlight"], t["primary"], 0.55), tint(t["highlight"], 0.55)]
+    if stack and not any(n in highlight or n in compare for n in names):  # nothing to stress: navy at the base, lighter upwards
+        p, o = t["primary"], t["other_bars"]
+        ramp = {1: [p], 2: [p, o], 3: [p, tint(p, 0.35), o], 4: [p, tint(p, 0.35), o, tint(o, 0.5)]}.get(
+            len(names), [p, tint(p, 0.25), tint(p, 0.5), o, tint(o, 0.5)])
+        return [ramp[i % len(ramp)] for i in range(len(names))]
     grays = ([t["gray_dark"], _mix(t["gray_dark"], t["other_bars"], 0.5), t["other_bars"]] if line else
              [t["gray_dark"], _mix(t["gray_dark"], t["other_bars"], 0.5), t["other_bars"], t["gray_light"]])
-    n_other = sum(1 for n in names if n not in highlight)
+    n_other = sum(1 for n in names if n not in highlight and n not in compare)
     if n_other == 1:
         grays = [t["other_bars"]]
     elif n_other == 2 and not line:
         grays = [t["gray_dark"], t["other_bars"]]
-    grays = grays + [t["primary"], "#D0D6DB"]
-    out, h_i, g_i = [], 0, 0
+    if stack:  # dark gray is as dark as the accent: layers beside it stay light, darker at the base
+        o = t["other_bars"]
+        grays = [o, tint(o, 0.5)] if n_other <= 2 else [_mix(t["gray_dark"], o, 0.6), o, tint(o, 0.5)]
+    grays = grays + ([] if stack else [t["primary"], "#D0D6DB"])
+    out, h_i, g_i, c_i = [], 0, 0, 0
     for n in names:
         if n in highlight:
             out.append(hl_pool[h_i % len(hl_pool)]); h_i += 1
+        elif n in compare:
+            out.append(_mix(t["primary"], t["gray_dark"], min(1, c_i * 0.5))); c_i += 1
         else:
             out.append(grays[g_i % len(grays)]); g_i += 1
     return out
@@ -1267,7 +1909,7 @@ def _no_invert(ch):
             dpt.find(qn("c:idx")).addnext(el)
 
 
-def waterfall(c, spec, body, box):
+def waterfall(c, spec, body, box, slide):
     """Native stacked column with an invisible base series (editable)."""
     x, y, w, h = box
     t = c.t
@@ -1307,12 +1949,37 @@ def waterfall(c, spec, body, box):
     name = body["series"][0]["name"]
     slot = w * 0.92 / max(n, 1)
     name_size, fits = _fit_names(cats, slot * 0.96, t["font_body"], S["label"] + 1)
+    # value labels fit inside their bars; narrower gaps before smaller type
+    unit_ph = "$?M" if (unit or "$M").startswith("$") else "?"
+    texts = [("+" if 0 < i < n - 1 and (v is None or v > 0) else "") + (unit_ph if v is None else fmt(v, unit, nf))
+             for i, v in enumerate(vals)]
+    gap = 40 if slot > 0.8 else 25
+    if _fit_width(texts, slot / (1 + gap / 100) - 0.04, t["font_body"], S["label"] + 2, bold=True) < S["label"] + 2:
+        gap = 25
+    label_size = _fit_width(texts, slot / (1 + gap / 100) - 0.04, t["font_body"], S["label"] + 2, bold=True)
+    # a bar lower than its label gets the label outside: above it, or below when the bar hangs under zero
+    name_lines = max(measure.lines(str(cn), slot * 0.96, t["font_body"], name_size) for cn in cats)
+    plot_h = max(0.5, h - name_lines * name_size * 1.25 / 72 - 0.3)
+    lo_, hi_ = min(lo for lo, _ in spans), max(hi for _, hi in spans)
+    per = ((hi_ - lo_) or 1) / plot_h  # axis units per inch
+    lab = label_size * 1.2 / 72 + 0.06
+    tag_up, tag_down = [0] * n, [0] * n
+    for i, (lo, hi) in enumerate(spans):
+        need = (lab + 0.07) * per  # PowerPoint sets the label a little in from the edge
+        if max(hi, 0) - max(lo, 0) < need and min(hi, 0) - min(lo, 0) < need:
+            if hi > 0:
+                tag_up[i] = lab * per
+            else:
+                tag_down[i] = -lab * per
+    outside = [bool(a or b_) for a, b_ in zip(tag_up, tag_down)]
     cd = CategoryChartData(number_format=nf)
     cd.categories = _broken(cats, slot * 0.96, t["font_body"], name_size)
     cd.add_series("base", base)
     cd.add_series(name, up)
     if below:
         cd.add_series(f"{name} (below zero)", down)
+    if any(outside):  # invisible, like the base: it only holds the labels of short bars
+        cd.add_series("label position", [a or b_ for a, b_ in zip(tag_up, tag_down)])
     gf = c.slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_STACKED, Inches(x), Inches(y), Inches(w), Inches(h), cd)
     ch = gf.chart
     ch.has_title = False
@@ -1320,20 +1987,22 @@ def waterfall(c, spec, body, box):
     ch.font.name = t["font_body"]
     _clean_axes(ch, t)
     short_chart(f"waterfall '{name}'", h)
-    # fit names and value labels to each bar's slot: in a half-width panel eight bars get about half an inch each
-    unit_ph = "$?M" if (unit or "$M").startswith("$") else "?"
-    texts = [("+" if 0 < i < n - 1 and (v is None or v > 0) else "") + (unit_ph if v is None else fmt(v, unit, nf))
-             for i, v in enumerate(vals)]
-    label_size = _fit_width(texts, slot * 0.98, t["font_body"], S["label"] + 2, bold=True)
+    if any(outside) or body.get("highlight"):  # headroom for the labels that moved out; a known axis for the shading
+        ch.value_axis.maximum_scale = max([hi_] + [hi + u for (_, hi), u in zip(spans, tag_up)]) * 1.02
+        ch.value_axis.minimum_scale = min([0, lo_] + [lo + d_ for (lo, _), d_ in zip(spans, tag_down)]) * 1.02
     if not fits or max(measure.width_pt(s_, t["font_body"], label_size, True) for s_ in texts) / 72 > slot:
         SIDEBAR_WARN.append(f"waterfall '{body['series'][0]['name']}': {n} bars are too narrow for their names or values at 9 pt; "
                             "give the chart a full-width panel or merge small steps")
     _font(ch.category_axis.tick_labels, t, size=name_size)
     _level_names(ch.category_axis)
     plot = ch.plots[0]
-    plot.gap_width = 40 if slot > 0.8 else 25
+    plot.gap_width = gap
     plot.overlap = 100
     b, *parts = plot.series
+    tags = parts.pop() if any(outside) else None
+    if tags is not None:
+        _fill(tags.format, None)
+        tags.invert_if_negative = False
     _fill(b.format, None)
     for s in [b, *parts]:
         s.invert_if_negative = False
@@ -1351,12 +2020,12 @@ def waterfall(c, spec, body, box):
             if p.get("placeholder"):
                 _fill(pt.format, t["gray_light"] if total else (None if hl else None),
                       dash_line=t["highlight"] if hl else t["placeholder"])
+            elif hl:  # a total too: often the title is about where the bridge ends
+                _fill(pt.format, t["highlight"])
             elif total:
                 _fill(pt.format, t["primary"])
-            elif hl:
-                _fill(pt.format, t["highlight"])
         # one label per bar, on its larger part (a bar that crosses zero has two)
-        s = parts[1] if below and abs(down[i]) > up[i] else parts[0]
+        s = tags if outside[i] else parts[1] if below and abs(down[i]) > up[i] else parts[0]
         dl = s.points[i].data_label
         dl.has_text_frame = True
         v = vals[i]
@@ -1365,9 +2034,10 @@ def waterfall(c, spec, body, box):
         r.font.size = Pt(label_size)
         r.font.bold = True
         r.font.name = t["font_body"]
-        dark = (total or hl) and v is not None
+        dark = (total or hl) and v is not None and not outside[i]
         r.font.color.rgb = rgb(t["white"] if dark else (t["highlight"] if hl else (t["placeholder"] if v is None else t["title"])))
-        dl.position = XL_LABEL_POSITION.INSIDE_END
+        dl.position = XL_LABEL_POSITION.INSIDE_BASE if outside[i] else XL_LABEL_POSITION.INSIDE_END
+    _focus(c, spec, slide, body, gf, box, cats, spans, [lab if u else 0 for u in tag_up], name_lines * name_size * 1.25 / 72 + 0.16)
     _no_invert(ch)
     return gf
 
@@ -1497,7 +2167,7 @@ def scatter(c, spec, slide, body, box):
         if ph_:
             _fill(fmt_obj, None, dash_line=t["highlight"] if on else t["placeholder"])
         else:
-            _fill(fmt_obj, t["highlight"] if on else t["other_bars"])
+            _fill(fmt_obj, t["highlight"] if on else t["primary"] if cats[i] in body.get("compare", []) else t["other_bars"])
             if sizes is not None:
                 fmt_obj.line.color.rgb = rgb(t["white"])
                 fmt_obj.line.width = Pt(0.75)
@@ -1830,12 +2500,44 @@ def table(c, spec, body, box, slide=None):
                 out.append(row.get("note", ""))
         return out
 
+    for j in range(1, ncols):  # PowerPoint widens a column its chip does not fit, and the table runs past the margin
+        cells_ = [r_["cells"][j - 1] for r_ in rows if j - 1 < len(r_["cells"]) and r_["cells"][j - 1].get("status")]
+        if not cells_:
+            continue
+        word = max([measure.width_pt(wd, FONTS["body"], S["body"], True) / 72 for cl in cells_ for wd in (cl.get("text") or "").split()] or [0])
+        need = chip_w + 0.3 + (word + 0.1 if word else 0)
+        others = [k for k in range(1, ncols) if k != j and not any(k - 1 < len(r_["cells"]) and r_["cells"][k - 1].get("status") for r_ in rows)]
+        room = sum(max(0.0, widths[k] - 0.8) for k in others)
+        take = min(need - widths[j], room)
+        if take > 0:
+            for k in others:
+                widths[k] -= take * max(0.0, widths[k] - 0.8) / room
+            widths[j] += take
+        # then wide enough to set the words beside the chip in two lines, with room that short columns do not use
+        txts = [cl["text"] for cl in cells_ if cl.get("text")]
+        full = max([measure.width_pt(tx, FONTS["body"], S["body"], True) / 72 for tx in txts] or [0])
+        want = next((v for v in (word + 0.1 * q for q in range(1, 40)) if all(_lines(tx, v + 0.2, S["body"], bold=True) <= 2 for tx in txts)), full) if txts else 0
+        for most in (1, 2):  # first from columns that stay on one line, then from those that fit on two
+            lend = {}
+            for k in others:
+                col_ = [str(tx) for tx in [cols[k - 1]] + [ct[k - 1] for ct in map(cell_texts, range(len(rows)), rows) if k - 1 < len(ct)] if tx]
+                word_ = max([measure.width_pt(wd, FONTS["body"], S["body"], True) / 72 for tx in col_ for wd in tx.split()] or [0]) + 0.4
+                floor_ = next((v for v in (max(0.9, word_) + 0.1 * q for q in range(60)) if all(_lines(tx, v - 0.1, S["body"], bold=True) <= most for tx in col_)), 99)
+                lend[k] = max(0.0, widths[k] - floor_)
+            tot = sum(lend.values())
+            take = min(chip_w + 0.3 + want - widths[j], tot) if txts else 0
+            if take > 0:
+                for k in others:
+                    widths[k] -= take * lend[k] / tot
+                widths[j] += take
+
     def heights(size):
         lsize = size + 1
         hh = max(_lines(col, widths[j], size, bold=True) for j, col in enumerate(cols, start=1)) * size * 1.2 / 72 + 0.16
         rh = []
         for i, row in enumerate(rows):
-            n = max([_lines(tx, widths[j] - (chip_w + 0.1 if j - 1 < len(row["cells"]) and row["cells"][j - 1].get("status") else 0), size)
+            n = max([_lines(tx, widths[j] - (chip_w + 0.1 if j - 1 < len(row["cells"]) and row["cells"][j - 1].get("status") else 0), size,
+                            bold=bool(row.get("highlight") or i == co_row))  # highlighted rows are set in bold, which runs wider
                      for j, tx in enumerate(cell_texts(i, row), start=1) if tx] or [1])
             lab_need = _lines(row["label"], widths[0], lsize, bold=True) * lsize * 1.2 / 72
             if row.get("basis"):  # B-08: how the row's estimate is built, under its label
@@ -1958,7 +2660,7 @@ def table(c, spec, body, box, slide=None):
                 bold=bool(on and (is_text_col or cell.get("point"))),
                 color=(t["highlight"] if (on and is_text_col) else (t["title"] if on or cell.get("point") else t["text"])),
                 size=size, align="l" if (is_text_col or not harvey_type or cell.get("status")) else "c", fill=tint,
-                indent=(chip_w + 0.1) if cell.get("status") else 0.0)
+                indent=(chip_w + 0.1) if cell.get("status") and txt else 0.0)
     bottom = y + head_h + sum(rhs)
     if chip_w:  # verdict chips sit on the computed row heights, before the cell's short reason
         xs_, acc = [], x
@@ -2066,7 +2768,8 @@ def text_body(c, spec, slide, body, box):
     gap = G["gap"]
     cw = (w - gap * (n - 1)) / n
     hdr_need = max([0.9] + [_est_h(col["header"], cw - 0.8, S["header"] + 1, 1.0, bold=True) + 0.32 for col in cols])
-    common = min([fit_size(col.get("detail", []), cw - 0.38, h - hdr_need - _reserve(slide, col) - 0.3, S["body"])
+    foot = _footer_h(cols, cw - 0.38)
+    common = min([fit_size(col.get("detail", []), cw - 0.38, h - hdr_need - _reserve(slide, col, foot) - 0.3, S["body"])
                   for col in cols] or [S["body"]])
     for i, col in enumerate(cols):
         cx = x + i * (cw + gap)
@@ -2083,9 +2786,9 @@ def text_body(c, spec, slide, body, box):
                color=t["white"] if emph else t["title"], line_spacing=1.0)
         paras = [bullet_runs(t, d) for d in col.get("detail", [])]
         if paras:
-            bh = h - hdr_h - _reserve(slide, col) - 0.3
+            bh = h - hdr_h - _reserve(slide, col, foot) - 0.3
             c.text(cx + 0.19, y + hdr_h + 0.2, cw - 0.38, bh, paras, size=common, line_spacing=1.12, space_after=common * BULLET_GAP)
-        _box_bottom(c, spec, slide, col, cx + 0.19, y + h, cw - 0.38, emph)
+        _box_bottom(c, spec, slide, col, cx + 0.19, y + h, cw - 0.38, emph, foot)
 
 
 def _quote_runs(text, t, size):
@@ -2254,7 +2957,7 @@ def cost_curve(c, spec, slide, body, box):
             groups.append(it["group"])
     if len(groups) > 4:
         SIDEBAR_WARN.append(f"slide {slide.get('id')}: cost curve has {len(groups)} colour groups; keep 4 or fewer")
-    shades = [t["primary"], t["highlight"], tint_of(t["highlight"], 0.45), t["other_bars"]]
+    shades = neutral_shades(t)
     gcol = {g: shades[i % 4] for i, g in enumerate(groups)}
     hl = set(body.get("highlight", []))
     pv = spec.value((body.get("price_line") or {}).get("point")) if body.get("price_line") else None
@@ -2481,7 +3184,7 @@ def _vertical_label(c, x, y, w, h, txt, fill, color):
 
 def _check_icon(c, x, y, d=0.26):
     t = c.t
-    dot = c.rect(x, y, d, d, fill=t["highlight"], shape=MSO_SHAPE.OVAL)
+    dot = c.rect(x, y, d, d, fill=t["primary"], shape=MSO_SHAPE.OVAL)
     for s_ in ("margin_top", "margin_bottom", "margin_left", "margin_right"):
         setattr(dot.text_frame, s_, 0)
     c.label_in(dot, "✓", size=S["small"], bold=True, color=t["white"])
@@ -2672,11 +3375,10 @@ def _freeform(c, rings, fill, line, name):
 
 
 def _class_colors(t, n):
-    """n steps of one hue, light to dark: tints of the accent, then the accent, then the primary."""
+    """n steps of one hue, light to dark: tints of the primary, then the primary (the accent is not a step of a scale)."""
     if n <= 2:
-        return [tint_of(t["highlight"], 0.55), t["primary"]][-n:]
-    tints = [tint_of(t["highlight"], 0.82 - (0.82 - 0.3) * k / max(1, n - 3)) for k in range(n - 2)]
-    return tints + [t["highlight"], t["primary"]]
+        return [tint_of(t["primary"], 0.6), t["primary"]][-n:]
+    return [tint_of(t["primary"], 0.84 * (1 - k / (n - 1))) for k in range(n - 1)] + [t["primary"]]
 
 
 def map_body(c, spec, slide, body, box):
@@ -2739,7 +3441,7 @@ def map_body(c, spec, slide, body, box):
         legend = list(zip(reversed(cols), reversed(labels)))
         no_data = body["geo"] == "us_states" and any(cc not in colors for cc in regs) or any(cc in listed and cc not in colors for cc in regs)
     elif style == "highlight":
-        gcols = [t["primary"], t["highlight"], tint_of(t["highlight"], 0.55)]
+        gcols = [t["highlight"], t["primary"], tint_of(t["primary"], 0.5)]  # the first group is the one the title names
         for g, gc in zip(body.get("groups", []), gcols):
             for cc in g["codes"]:
                 colors[cc] = gc
@@ -2765,7 +3467,7 @@ def map_body(c, spec, slide, body, box):
                 continue
             cx, cy = P_(*regs[code]["label"])
             r_ = rmax * math.sqrt(max(v, 0) / vmax)
-            dot = c.rect(cx - r_, cy - r_, 2 * r_, 2 * r_, fill=t["highlight"], line=t["white"], weight=1, shape=MSO_SHAPE.OVAL)
+            dot = c.rect(cx - r_, cy - r_, 2 * r_, 2 * r_, fill=t["primary"], line=t["white"], weight=1, shape=MSO_SHAPE.OVAL)
             sf = dot.fill._xPr.find(qn("a:solidFill"))  # 80% opaque so overlapping bubbles stay readable
             if sf is not None and len(sf):
                 etree.SubElement(sf[0], qn("a:alpha"), val="80000")
@@ -2860,7 +3562,7 @@ def marimekko(c, spec, slide, body, box):
     ph = bot - top
     widths = [abs(spec.value(cl["width"]) or 0) for cl in cols]
     tot = sum(widths) or 1
-    fills = [t["primary"], t["highlight"], tint_of(t["highlight"], 0.45), tint_of(t["highlight"], 0.72), t["other_bars"], tint_of(t["other_bars"], 0.5)]
+    fills = [t["primary"], tint_of(t["primary"], 0.3), tint_of(t["primary"], 0.55), t["other_bars"], tint_of(t["other_bars"], 0.35), tint_of(t["other_bars"], 0.65)]
     hl = {(hh["column"], hh["row"]) for hh in body.get("highlight", [])}
     xx = px
     first_bands = []
@@ -2876,7 +3578,7 @@ def marimekko(c, spec, slide, body, box):
             ch = ph * v / ssum
             col = fills[ri % len(fills)]
             c.rect(xx, yy, cw, max(0.005, ch), fill=col, line=t["white"], weight=1)
-            dark = ri < 2 or col == t["primary"]
+            dark = _luma(col) < 0.55
             if cw > 0.45 and ch > 0.26:
                 c.text(xx, yy + ch / 2 - 0.12, cw, 0.24, dp_fmt(spec, p_), size=S["label"], color=t["white"] if dark else t["title"], align="c")
             if (cl["label"], rows[ri] if ri < len(rows) else None) in hl:
@@ -2926,7 +3628,7 @@ def donut(c, spec, slide, body, box):
         cx, cy = x + cell * (i + 0.5), top + r
         v = spec.value(it["point"])
         share = max(0.0, min(1.0, v if v is not None else 0))
-        col = t["primary"] if it.get("emphasis") else t["highlight"]
+        col = t["highlight"] if it.get("emphasis") else t["primary"]
         thick = r * 0.34
         _ring(c, cx, cy, r, r - thick, 0, 359.9, tint_of(t["other_bars"], 0.45), "donut base")
         if share > 0:
@@ -3151,6 +3853,13 @@ def content(c, spec, slide, page_no):
     if slide.get("basis") and slide.get("status") != "ghost":
         bx, by, bw, bh = box
         basis_strip(c, spec, slide["basis"], (bx, by + bh + G["gap"], bw, BASIS_H))
+    elif slide.get("basis_line") and slide.get("status") != "ghost":  # B-08 in one small line, for estimates the title does not rest on
+        bx, by, bw, bh = box
+        lh = _basis_line_h(slide, bw)
+        if lh > 2.5 * S["small"] * 1.2 / 72:
+            SIDEBAR_WARN.append("basis_line runs to more than two lines; keep the formula and drop the commentary")
+        c.text(bx, by + bh + 0.1, bw, lh, [[(BASIS_LEAD, {"bold": True}), (slide["basis_line"], {})]], size=S["small"],
+               color=c.t["muted"], line_spacing=1.0)
     if slide.get("status") != "ghost" and (body or {}).get("kind") != "matrix":
         sidebar(c, spec, slide)
     so_what_bar(c, slide)
@@ -3483,24 +4192,23 @@ def so_what_bar(c, slide):
         return
     t = c.t
     m = G["margin"]
-    y = G["content_bottom"] - G["sowhat_h"]
-    if slide.get("footnotes"):
-        y -= G["line_h"] * len(slide["footnotes"])
+    sh = _sowhat_h(slide)
+    y = G["content_bottom"] - sh - _foot_lines_h(slide)
     if slide.get("so_what_style") == "line":
         # no label: public decks never print "So what"; a bold sentence under a rule, accent bar on the left
         c.line(m, y + 0.02, G["slide_w"] - m, y + 0.02, color=t["rule"], weight=0.75)
-        c.rect(m, y + 0.12, 0.06, G["sowhat_h"] - 0.16, fill=t["highlight"])
-        c.text(m + 0.22, y + 0.12, G["slide_w"] - 2 * m - 0.22, G["sowhat_h"] - 0.16, slide["so_what"], size=S["sowhat"] + 2,
+        c.rect(m, y + 0.12, 0.06, sh - 0.16, fill=t["highlight"])
+        c.text(m + 0.22, y + 0.12, G["slide_w"] - 2 * m - 0.22, sh - 0.16, slide["so_what"], size=S["sowhat"] + 2,
                bold=True, color=t["title"], font=t["font_title"], anchor="m")
         return
-    bar = c.rect(m, y, G["slide_w"] - 2 * m, G["sowhat_h"], fill=t["primary"])
+    bar = c.rect(m, y, G["slide_w"] - 2 * m, sh, fill=t["primary"])
     tf = bar.text_frame
     tf.margin_left = Inches(0.23)
     tf.vertical_anchor = MSO_ANCHOR.MIDDLE
     c.label_in(bar, slide["so_what"], size=S["sowhat"], bold=True, color=t["white"], align="l", font=t["font_title"])
 
 
-def _bench_line(c, spec, ch, bench, box, values, unit, value_format):
+def _bench_line(c, spec, ch, bench, box, values, unit, value_format, cats=(), bars=None):
     """Benchmark as a dashed horizontal line across a column or line chart (not as an extra category)."""
     x, y, w, h = box
     t = c.t
@@ -3513,6 +4221,11 @@ def _bench_line(c, spec, ch, bench, box, values, unit, value_format):
     va.maximum_scale = top
     # fix the inner plot area so the line can be placed exactly
     lx, ly, lw, lh = 0.03, 0.10, 0.94, 0.78
+    if cats:  # names that wrap need their lines under the plot, or PowerPoint cuts them to "FY2026 if…"
+        slot = w * 0.92 / len(cats) * 0.96
+        nsize, _ = _fit_names(cats, slot, t["font_body"], S["label"] + 1)
+        nl = max(measure.lines(str(n_), slot, t["font_body"], nsize) for n_ in cats)
+        lh = max(0.4, min(lh, 1 - ly - (nl * nsize * 1.25 / 72 + 0.16) / h))
     plotArea = ch._chartSpace.find(qn("c:chart")).find(qn("c:plotArea"))
     layout = plotArea.find(qn("c:layout"))
     if layout is None:
@@ -3526,10 +4239,31 @@ def _bench_line(c, spec, ch, bench, box, values, unit, value_format):
                      ("c:x", lx), ("c:y", ly), ("c:w", lw), ("c:h", lh)):
         etree.SubElement(ml, qn(tag), val=str(val))
     yy = y + h * (ly + lh * (1 - bv / top))
+    c.bench_y = yy
     c.line(x + w * lx, yy, x + w * (lx + lw), yy, color=t["gray_dark"], weight=1.25, dash=True)
-    c.text(x + w * lx, yy - 0.3, 3.4, 0.26,
+    bx, align = x + w * lx, "l"
+    if bars:  # columns: at the end of the line where no bar or value stands in the label's way
+        txt = bench["label"] + "  " + fmt(bv, (spec.dpoint(bench["point"]) or {}).get("unit"), value_format)
+        tw, step_ = measure.width_pt(txt, t["font_body"], S["label"], True) / 72 + 0.1, w * lw / len(bars)
+        tag = (S["label"] + 2) * 1.2 / 72 + 0.08
+        def hits(a, b):  # columns under a..b whose body or value label reaches into the strip above the line
+            n_ = 0
+            for i, v in enumerate(bars):
+                mid, up = x + w * lx + step_ * (i + 0.5), y + h * (ly + lh * (1 - (v or 0) / top))
+                half = step_ / 1.45 / 2 if up < yy - 0.04 else 0.32
+                inside = v is not None and v <= bv and up - yy < tag + 0.06  # tucked into its bar, under the line
+                n_ += v is not None and not inside and a < mid + half and b > mid - half and up - tag < yy - 0.04
+            return n_
+        left, right = hits(bx, bx + tw), hits(x + w * (lx + lw) - tw, x + w * (lx + lw))
+        if left and not right:
+            bx, align = x + w * (lx + lw) - 3.4, "r"
+        elif left:
+            SIDEBAR_WARN.append(f"benchmark '{bench['label'][:30]}': its label meets a bar or a value at both ends of the line; "
+                                "shorten it, or sort the bars so the low ones stand at one end")
+    c.text(bx, yy - 0.3, 3.4, 0.26,
            [[(bench["label"] + "  ", {"color": t["gray_dark"]}), (fmt(bv, (spec.dpoint(bench["point"]) or {}).get("unit"), value_format), {"bold": True, "color": t["gray_dark"]})]],
-           size=S["label"], align="l")
+           size=S["label"], align=align)
+    return lh
 
 
 def _stand_ins(n, kind):
@@ -3595,9 +4329,14 @@ def _is_target(slide, item):
     return bool(co) and co["target"] in [str(item.get(k)) for k in ("header", "label", "id", "code") if item.get(k)]
 
 
-def _reserve(slide, item):
+def _footer_h(items, w):
+    """One footer height for boxes side by side, from the longest footer as it wraps (so their rules line up)."""
+    return max([0.5] + [_est_h(it["footer"], w, S["label"] + 1, 1.15, bold=True) + 0.16 for it in items if it.get("footer")])
+
+
+def _reserve(slide, item, foot=0.5):
     """Height kept free at the bottom of a box for its point line, footer and callout."""
-    return (0.62 if item.get("point") else 0) + (0.5 if item.get("footer") else 0) + (1.0 if _is_target(slide, item) else 0)
+    return (0.62 if item.get("point") else 0) + (foot if item.get("footer") else 0) + (1.0 if _is_target(slide, item) else 0)
 
 
 def _alert(c, x, y, d=0.3):
@@ -3621,7 +4360,7 @@ def _callout_box(c, x, y, w, h, co):
     c.text(x + 0.18, y + 0.1, w - 0.28, h - 0.15, paras, size=size, line_spacing=1.05)
 
 
-def _box_bottom(c, spec, slide, item, x, bottom, w, emph=False):
+def _box_bottom(c, spec, slide, item, x, bottom, w, emph=False, foot=0.5):
     """Draw, from the bottom up: point line, footer, callout. Returns nothing."""
     t = c.t
     y = bottom
@@ -3629,18 +4368,18 @@ def _box_bottom(c, spec, slide, item, x, bottom, w, emph=False):
         y -= 0.62
         _point_line(c, spec, item, x, y, w, emph)
     if item.get("footer"):
-        y -= 0.5
+        y -= foot
         c.line(x, y + 0.04, x + w, y + 0.04, color=t["rule"])
-        c.text(x, y + 0.14, w, 0.32, item["footer"], size=S["label"] + 1, bold=True, color=t["highlight"] if emph else t["title"])
+        c.text(x, y + 0.14, w, foot - 0.18, item["footer"], size=S["label"] + 1, bold=True, color=t["highlight"] if emph else t["title"])
     if _is_target(slide, item):
         y -= 1.0
         _callout_box(c, x, y + 0.06, w, 0.88, slide["callout"])
 
 
 def bullet_runs(t, text, color=None, sub=False):
-    """One bullet convention on every slide: an accent square for bullets, a muted dash for sub-bullets,
+    """One bullet convention on every slide: a square in the primary colour for bullets, a muted dash for sub-bullets,
     and **bold lead-ins** as in the takeaway sidebar."""
-    runs = [("–  ", {"color": t["muted"]})] if sub else [("▪  ", {"color": t["highlight"]})]
+    runs = [("–  ", {"color": t["muted"]})] if sub else [("▪  ", {"color": t["primary"]})]
     for k, part in enumerate(str(text).split("**")):
         if part:
             runs.append((part, {"color": color or t["text"], "bold": k % 2 == 1}))
@@ -3746,7 +4485,8 @@ def framework(c, spec, slide, body, box):
     cw = (w - gap * (cols - 1)) / cols
     rh = (bottom - top - gap * (rows - 1)) / rows
     hdr_h = min(0.95, rh * 0.38)
-    common = min(fit_size(it.get("detail", []), cw - 0.34, rh - hdr_h - _reserve(slide, it) - 0.2, S["body"])
+    foot = _footer_h(items, cw - 0.34)
+    common = min(fit_size(it.get("detail", []), cw - 0.34, rh - hdr_h - _reserve(slide, it, foot) - 0.2, S["body"])
                  for it in items)
     for i, it in enumerate(items):
         r, k = divmod(i, cols)
@@ -3759,8 +4499,8 @@ def framework(c, spec, slide, body, box):
         _badge(c, bx + 0.17, by + 0.17, it.get("id") or str(i + 1), dark=not emph)
         c.text(bx + 0.6, by + 0.17, cw - 0.75, hdr_h - 0.22, it["header"], size=S["header"], bold=True,
                color=t["white"] if emph else t["title"], line_spacing=1.0)
-        _bullets(c, it.get("detail", []), bx + 0.17, by + hdr_h + 0.16, cw - 0.34, rh - hdr_h - _reserve(slide, it) - 0.2, size=common, fixed=True)
-        _box_bottom(c, spec, slide, it, bx + 0.17, by + rh - 0.08, cw - 0.34, emph)
+        _bullets(c, it.get("detail", []), bx + 0.17, by + hdr_h + 0.16, cw - 0.34, rh - hdr_h - _reserve(slide, it, foot) - 0.2, size=common, fixed=True)
+        _box_bottom(c, spec, slide, it, bx + 0.17, by + rh - 0.08, cw - 0.34, emph, foot)
 
 
 def process(c, spec, slide, body, box):
@@ -3790,7 +4530,8 @@ def process(c, spec, slide, body, box):
     overlap = 0.12
     cw = (w + overlap * (n - 1)) / n
     ramp = [t["other_bars"], t["gray_mid"], t["gray_dark"], t["primary"]]
-    common = min(fit_size(s_.get("detail", []), cw - overlap - 0.25, h - ch_h - 0.55 - _reserve(slide, s_), S["body"])
+    foot = _footer_h(steps, cw - overlap - 0.25)
+    common = min(fit_size(s_.get("detail", []), cw - overlap - 0.25, h - ch_h - 0.55 - _reserve(slide, s_, foot), S["body"])
                  for s_ in steps)
     for i, s_ in enumerate(steps):
         cx = x + i * (cw - overlap)
@@ -3804,8 +4545,8 @@ def process(c, spec, slide, body, box):
         bw = cw - overlap - 0.25
         top = y + ch_h + 0.22
         c.text(bx, top, bw, 0.25, f"STEP {i + 1}", size=S["small"] - 1, bold=True, color=t["highlight"] if emph else t["muted"])
-        _bullets(c, s_.get("detail", []), bx, top + 0.3, bw, y + h - top - 0.3 - _reserve(slide, s_), size=common, fixed=True)
-        _box_bottom(c, spec, slide, s_, bx, y + h, bw, emph)
+        _bullets(c, s_.get("detail", []), bx, top + 0.3, bw, y + h - top - 0.3 - _reserve(slide, s_, foot), size=common, fixed=True)
+        _box_bottom(c, spec, slide, s_, bx, y + h, bw, emph, foot)
         if i < n - 1:
             c.line(cx + cw - overlap + 0.02, top, cx + cw - overlap + 0.02, y + h, color=t["rule"])
 
@@ -3847,7 +4588,7 @@ def timeline(c, spec, slide, body, box):
             if "_layout" not in m_:
                 continue
             mx, lw_, right, lane = m_.pop("_layout")
-            c.rect(mx - 0.1, my + 0.02, 0.2, 0.2, fill=t["highlight"], shape=MSO_SHAPE.DIAMOND)
+            c.rect(mx - 0.1, my + 0.02, 0.2, 0.2, fill=t["primary"], shape=MSO_SHAPE.DIAMOND)
             ly = my - 0.02 + lane * 0.26
             if lane:
                 c.line(mx, my + 0.22, mx, ly + 0.04, color=t["rule"])
@@ -3957,7 +4698,7 @@ def tree(c, spec, slide, body, box):
             r2.font.bold = True
             r2.font.name = t["font_title"]
             ph = node["point"].get("placeholder")
-            r2.font.color.rgb = rgb(t["placeholder"] if ph else (t["white"] if dark else t["highlight"]))
+            r2.font.color.rgb = rgb(t["placeholder"] if ph else (t["white"] if dark else t["title"]))
         kids = node.get("children") or []
         if kids:
             midx = bx + bw + gapx / 2
@@ -4059,7 +4800,7 @@ def case(c, spec, slide, body, box):
     top = y
     if body.get("subject"):
         sh_ = _est_h("CASE  " + body["subject"], w, S["body"], 1.0, bold=True)
-        c.text(x, y, w, sh_, [[("CASE  ", {"bold": True, "color": t["highlight"]}), (body["subject"], {"bold": True, "color": t["title"]})]],
+        c.text(x, y, w, sh_, [[("CASE  ", {"bold": True, "color": t["muted"]}), (body["subject"], {"bold": True, "color": t["title"]})]],
                size=S["body"], line_spacing=1.0)
         top += sh_ + 0.15
     hh = y + h - top
@@ -4103,28 +4844,48 @@ def equation_row(c, spec, terms, box, big=False):
     t = c.t
     n = len(terms)
     opw = 0.45 if big else 0.3
+    pad = 0.16 if big else 0.1
+    low = 28 if big else 15  # the number size every card should reach
+    def needs():
+        return [max([measure.width_pt(dp_fmt(spec, tm["point"]), t["font_title"], low, True)] +
+                    [measure.width_pt(wd, t["font_body"], 10, False) for wd in re.split(r"[\s\-–]+", tm["caption"])]) / 72 + 2 * pad + 0.07 for tm in terms]
+    if not big and sum(needs()) > w - opw * (n - 1):
+        opw, pad = 0.22, 0.07
     cw = (w - opw * (n - 1)) / n
+    need = needs()
+    short = sum(max(0.0, v - cw) for v in need)
+    slack = sum(max(0.0, cw - v) for v in need)
+    give = min(1.0, short / slack) if slack else 0  # cards with short numbers lend width to those with long ones
+    got = min(1.0, slack / short) if short else 0
+    cws = [cw + (v - cw) * (got if v > cw else give) for v in need]
+    cx = x
+    top_size = 40 if big else 22
+    if opw == 0.22:  # a crowded row: one size for all its numbers
+        top_size = max(9, min([top_size] + [int(low * (cw_ - 2 * pad - 0.05) * 72 / measure.width_pt(dp_fmt(spec, tm["point"]), t["font_title"], low, True))
+                                            for cw_, tm in zip(cws, terms)]))
     for i, tm in enumerate(terms):
-        cx = x + i * (cw + opw)
+        if i:
+            cx += cw + opw
+        cw = cws[i]
         last = i == n - 1
         if i:
             c.text(cx - opw, y, opw, h, tm.get("op") or "=", size=(30 if big else 20), bold=True,
                    color=t["muted"], align="c", anchor="m", font=t["font_title"])
         known = spec.dpoint(tm["point"]) is not None
-        shp = c.rect(cx, y, cw, h, fill=t["primary"] if last else t["sidebar"], radius=0.05 if t["bar_radius"] else None)
+        shp = c.rect(cx, y, cw, h, fill=(t["highlight"] if big else t["primary"]) if last else t["sidebar"], radius=0.05 if t["bar_radius"] else None)
         ink = t["white"] if last else t["sidebar_text"]
-        pad = 0.16 if big else 0.1
         nh = 0.75 if big else 0.42
         label = dp_fmt(spec, tm["point"])
-        nsize = 40 if big else 22
-        while nsize > 12 and measure.width_pt(label, t["font_title"], nsize, True) > (cw - 2 * pad - 0.05) * 72:
+        nsize = top_size
+        while nsize > 9 and measure.width_pt(label, t["font_title"], nsize, True) > (cw - 2 * pad - 0.05) * 72:
             nsize -= 1  # never wrap a number
         c.text(cx + pad, y + (0.25 if big else 0.06), cw - 2 * pad, nh, label,
                size=round(nsize * 2) / 2, bold=True, font=t["font_title"],
-               color=(t["placeholder"] if not known else (t["white"] if last else t["highlight"])))
+               color=(t["placeholder"] if not known else ink))
         cap_y = y + (0.25 if big else 0.06) + nh + 0.04
         size = fit_size([tm["caption"]], cw - 2 * pad, y + h - cap_y - 0.1, S["body"] if big else S["label"] + 1,
                         min_size=9, indent=0, line_spacing=1.05)
+        size = _fit_width(re.split(r"[\s\-–]+", tm["caption"]), cw - 2 * pad - 0.02, t["font_body"], size, min_size=8.5)  # no word breaks
         if _est_h(tm["caption"], cw - 2 * pad, size, 1.05) > y + h - cap_y - 0.04:
             SIDEBAR_WARN.append(f"equation card '{tm['caption'][:30]}' does not fit; shorten the caption")
         c.text(cx + pad, cap_y, cw - 2 * pad, y + h - cap_y - 0.06, tm["caption"], size=size, color=ink, line_spacing=1.05)
@@ -4134,8 +4895,11 @@ def basis_strip(c, spec, basis, box):
     x, y, w, h = box
     t = c.t
     lab_w = 1.25
-    c.text(x, y, lab_w - 0.1, h, basis.get("header") or "How we estimated it", size=S["label"] + 1, bold=True,
-           color=t["title"], anchor="m")
+    head = basis.get("header") or "How we estimated it"
+    size = fit_size([head], lab_w - 0.1, h, S["label"] + 1, min_size=10.5, indent=0, line_spacing=1.15, bold=True)
+    if _est_h(head, lab_w - 0.1, size, 1.15, bold=True) > h + 0.02:
+        SIDEBAR_WARN.append(f"estimate strip header '{head[:30]}' does not fit; keep it to about six words")
+    c.text(x, y, lab_w - 0.1, h, head, size=size, bold=True, color=t["title"], anchor="m")
     equation_row(c, spec, basis["terms"], (x + lab_w, y, w - lab_w, h))
 
 
@@ -4186,8 +4950,7 @@ def bartable(c, spec, slide, body, box):
     for j in scale:
         unit_ = next(((spec.dpoint(r["cells"][j].get("point")) or {}).get("unit") for r in rows if spec.dpoint(r["cells"][j].get("point"))), None)
         sc = 100 if unit_ == "%" else 1
-        digs = [_num(spec.value(r["cells"][j].get("point")) * sc) for r in rows if spec.value(r["cells"][j].get("point")) is not None]
-        dec = max([len(d_.split(".")[1]) if "." in d_ else 0 for d_ in digs] or [0])
+        dec = _shared_decimals(spec, [r["cells"][j].get("point") for r in rows], sc)
         col_vf[j] = (("0." + "0" * dec) if dec else "0") + ("%" if unit_ == "%" else "") if dec else None
     size = S["body"]
     need = [max([0.5] + [_est_h(r["cells"][j].get("text", ""), widths[j] - 0.2, size, 1.1) + 0.2
@@ -4240,13 +5003,25 @@ def dumbbell(c, spec, slide, body, box):
     known = [v for r in rows for v in vals(r) if v is not None] or [0, 1]
     lo, hi, step = _nice_axis(known + [0] if min(known) >= 0 else known)
     fam = FONTS["body"]
+    pct = all((spec.dpoint(r[k]) or {}).get("unit", "%") == "%" for r in rows for k in ("from", "to"))
+    dec = _shared_decimals(spec, [r[k] for r in rows for k in ("from", "to")], 100 if pct else 1)
+    vf = ("0." + "0" * dec if dec else "0") + ("%" if pct else "") if dec or pct else None
     lab_w = min(w * 0.3, max(measure.width_pt(r["label"], fam, S["body"] + 2, True) for r in rows) / 72 + 0.3)
     has_change = any(r.get("change") for r in rows)
     ch_w = 1.3 if has_change else 0
     x0, x1 = x + lab_w + 0.5, x + w - ch_w - 0.5
     X = lambda v: x0 + (x1 - x0) * (v - lo) / ((hi - lo) or 1)
+    for r in rows:  # a value near the low end has its label left of the dot: keep it off the row's name
+        a, b = vals(r)
+        if a is None or b is None:
+            continue
+        k, v_ = ("from", a) if a < b else ("to", b)
+        left = 0.1 + 0.06 + measure.width_pt(dp_fmt(spec, r[k], vf), fam, S["label"] + 1, k == "to") / 72 + 0.1
+        short = (x + lab_w + 0.1) - (X(v_) - left)
+        if short > 0:
+            x0 += short / max(0.2, 1 - (v_ - lo) / ((hi - lo) or 1))
     leg_h = 0.4
-    c_from, c_to = t["other_bars"], t["highlight"]
+    c_from, c_to = t["other_bars"], t["primary"]
     lx = x
     for nm, col in zip(body["names"], (c_from, c_to)):
         nw_ = measure.width_pt(nm, fam, S["label"] + 1) / 72 + 0.15
@@ -4254,35 +5029,40 @@ def dumbbell(c, spec, slide, body, box):
         c.text(lx + 0.26, y + 0.02, nw_, 0.34, nm, size=S["label"] + 1, color=t["text"], anchor="m")
         lx += 0.26 + nw_ + 0.3
     if has_change:
-        c.text(x + w - ch_w, y + 0.02, ch_w, 0.34, body.get("change_header") or "Change", size=S["label"] + 1, bold=True,
+        c.text(x + w - ch_w, y + 0.02, ch_w - 0.2, 0.34, body.get("change_header") or "Change", size=S["label"] + 1, bold=True,
                color=t["muted"], align="r", anchor="m")
     top = y + leg_h + 0.05
     c.line(x, top, x + w, top, color=t["primary"], weight=1.5)
     axis_h = 0.3
-    rh = min(1.0, (h - leg_h - axis_h - 0.1) / len(rows))
+    rh = min(1.9, (h - leg_h - axis_h - 0.1) / len(rows))  # few rows spread to the foot of the sidebar, not a gap under them
     body_h = rh * len(rows)
     v = lo
     while v <= hi + 1e-9:  # light gridlines and round tick values under the rows
         c.rect(X(v) - 0.007, top + 0.05, 0.014, body_h, fill=t["gray_light"])
-        c.text(X(v) - 0.4, top + 0.08 + body_h, 0.8, 0.26, fmt(v, None), size=S["small"], color=t["muted"], align="c")
+        c.text(X(v) - 0.4, top + 0.08 + body_h, 0.8, 0.26, fmt(v, "%" if pct else None), size=S["small"], color=t["muted"], align="c")
         v += step
     d = 0.2
-    digs = [_num(v_) for v_ in known]  # one number of decimals for every dot label (1.0 beside 0.8, not 1)
-    dec = max([len(s_.split(".")[1]) if "." in s_ else 0 for s_ in digs] or [0])
-    vf = ("0." + "0" * dec) if dec else None
     for k, r in enumerate(rows):
         cy = top + 0.05 + k * rh + rh / 2
         on = r.get("highlight")
         a, b = vals(r)
-        c.text(x, cy - rh / 2, lab_w, rh, r["label"], size=S["body"] + 2, bold=bool(on), anchor="m",
-               color=t["title"] if on else t["text"])
+        if r.get("basis"):  # B-08: how the estimate was built, under the name
+            size = S["body"] if rh > 0.75 else S["label"] + 1
+            lh, bh = _est_h(r["label"], lab_w, size, 1.0, bold=bool(on)), _est_h(r["basis"], lab_w, S["small"], 1.0)
+            if lh + bh + 0.04 > rh:
+                SIDEBAR_WARN.append(f"slide {slide['id']}: '{r['label'][:30]}' and its basis do not fit their row; shorten them or drop a row")
+            c.text(x, cy - rh / 2, lab_w, rh, [[(r["label"], {"bold": bool(on), "color": t["title"] if on else t["text"]})],
+                                               [(r["basis"], {"size": S["small"], "color": t["muted"]})]], size=size, anchor="m", line_spacing=1.0, space_after=2)
+        else:
+            c.text(x, cy - rh / 2, lab_w, rh, r["label"], size=S["body"] + 2, bold=bool(on), anchor="m",
+                   color=t["title"] if on else t["text"])
         if a is None or b is None:
             c.text(x0, cy - 0.15, 1.5, 0.3, "?", size=S["body"], color=t["placeholder"])
             continue
         xa, xb = X(a), X(b)
-        c.rect(min(xa, xb), cy - 0.025, max(0.02, abs(xb - xa)), 0.05, fill=c_to if on else t["gray_mid"])
+        c.rect(min(xa, xb), cy - 0.025, max(0.02, abs(xb - xa)), 0.05, fill=t["highlight"] if on else t["gray_mid"])
         c.rect(xa - d / 2, cy - d / 2, d, d, fill=c_from, shape=MSO_SHAPE.OVAL)
-        c.rect(xb - d / 2, cy - d / 2, d, d, fill=c_to, shape=MSO_SHAPE.OVAL)
+        c.rect(xb - d / 2, cy - d / 2, d, d, fill=t["highlight"] if on else c_to, shape=MSO_SHAPE.OVAL)
         la, lb = dp_fmt(spec, r["from"], vf), dp_fmt(spec, r["to"], vf)
         wa = measure.width_pt(la, fam, S["label"] + 1) / 72 + 0.1
         wb = measure.width_pt(lb, fam, S["label"] + 1, True) / 72 + 0.1
@@ -4292,12 +5072,18 @@ def dumbbell(c, spec, slide, body, box):
         c.text(xb - d / 2 - 0.06 - wb if right_a else xb + d / 2 + 0.06, cy - 0.15, wb, 0.3, lb, size=S["label"] + 1,
                bold=True, color=t["title"], align="r" if right_a else "l", anchor="m")
         if r.get("change"):
-            c.text(x + w - ch_w, cy - rh / 2, ch_w, rh, dp_fmt(spec, r["change"], signed=True), size=S["body"] + 2, bold=True,
+            c.text(x + w - ch_w, cy - rh / 2, ch_w - 0.2, rh, dp_fmt(spec, r["change"], signed=True), size=S["body"] + 2, bold=True,
                    align="r", anchor="m", color=t["highlight"] if on else t["title"])
 
 
-def range_fmt(lo, hi, unit):
-    """15–30, $3–7, 80–120K: the unit is written once, on the high end."""
+def range_fmt(lo, hi, unit, decimals=None):
+    """15–30, $3–7, 80–120K: the unit is written once, on the high end. With the driver's own decimals, the ends keep
+    as many of them as they need ($0–1.25M beside a value of $1.25M, not $0–1.3M)."""
+    if decimals and (unit == "%" or (unit or "").startswith("$")):
+        sc = 100 if unit == "%" else 1
+        dec = max(next((k for k in range(decimals) if abs(v * sc - round(v * sc, k)) < 1e-9), decimals) for v in (lo, hi))
+        vf = lambda v: ("0." + "0" * dec if dec and v else "0") + ("%" if unit == "%" else "")
+        return _join_range(fmt(lo, unit, vf(lo)), fmt(hi, unit, vf(hi)))
     a, b = fmt(lo, unit), fmt(hi, unit)
     pre = "$" if a.startswith("$") and b.startswith("$") else ""
     tail = b[len(pre) + len(_num(hi)):] if b.startswith(pre + _num(hi)) else ""
@@ -4324,7 +5110,9 @@ def model_sensitivity(spec, body):
 
 def model_body(c, spec, body, box):
     """Estimate as a model (B-13): driver table (value, basis, range) and a tornado of the result at each
-    driver's low and high, rows aligned. The result row closes the table."""
+    driver's low and high, rows aligned. The result row closes the table. result.threshold draws the limit the
+    answer is held against, so the reader sees which driver crosses it. A range that is our assumption, not the
+    sources', is marked in the Range column and its reason printed under the table."""
     x, y, w, h = box
     t = c.t
     rows = model_sensitivity(spec, body)
@@ -4338,9 +5126,16 @@ def model_body(c, spec, body, box):
     cols = [("Driver", 0.27), ("Value", 0.19), ("Basis", 0.30), ("Range", 0.24)]
     pad = 0.18  # space between the right-aligned value and the basis text
     head_h = 0.42
-    res_h = 0.75
+    th = body["result"].get("threshold")
+    thd = spec.dpoint(th["point"]) if th else None
+    limit = thd["value"] if thd and isinstance(thd.get("value"), (int, float)) else None
+    res_h = 0.75 if limit is None else 0.98  # room for a second label line when the limit sits near the base
     n = len(rows)
-    rh = min(0.66, (h - head_h - res_h - 0.1) / max(1, n))
+    assumed = [(dv["label"], rg_.get("basis")) for dv, lo, _ in rows
+               if lo is not None and (rg_ := (spec.dpoint(dv["point"]) or {}).get("range") or {}).get("kind") == "assumption"]
+    note = "* Our assumption, not from the sources. " + " · ".join(f"{a}: {b or 'no reason given'}" for a, b in assumed) if assumed else ""
+    note_h = _est_h(note, w, S["label"], 1.05) + 0.1 if note else 0.0
+    rh = min(0.66, (h - head_h - res_h - note_h - 0.1) / max(1, n))
     # headers
     cx = x
     for name, f in cols:
@@ -4352,19 +5147,33 @@ def model_body(c, spec, body, box):
     c.line(x, y + head_h, x + w, y + head_h, color=t["title"], weight=1)
     # scale for the tornado: base and every end, with room for the end labels
     ends = [v for _, lo, hi in rows if lo is not None for v in (lo, hi)] + ([base] if base is not None else [])
+    if ends and limit is not None:
+        ends.append(limit)
+    # end labels take the result's own decimals when it states them (2.65 must not read 2.6), else one; none past 100
+    scale_ = 100 if unit == "%" else 1
+    dec = (res or {}).get("decimals")
+    if dec is None:
+        dec = 1 if base is not None and abs(base * scale_) < 100 else 0
+    vf = ("0." + "0" * dec if dec else "0") + ("%" if unit == "%" else "")
+    end_size = S["label"]
     lab_w = 0.75
+    if ends:
+        texts_ = [fmt(v, unit, vf) for v in ends]
+        lab_w = min(1.15, max(lab_w, max(measure.width_pt(s_, t["font_body"], end_size) for s_ in texts_) / 72.0 + 0.16))
+        end_size = _fit_width(texts_, lab_w - 0.14, t["font_body"], end_size)
     if ends:
         vmin, vmax = min(ends), max(ends)
         span = (vmax - vmin) or 1
         px0, px1 = tx2 + lab_w, tx2 + tw2 - lab_w
         to_x = lambda v: px0 + (v - vmin) / span * (px1 - px0)
     low_c, high_c = tint(t["primary"], 0.55), t["primary"]
+    taken = []  # where the end labels sit, so the limit line can stop for them
     for k, (dv, lo, hi) in enumerate(rows):
         ry = y + head_h + k * rh
         d = spec.dpoint(dv["point"]) or {}
         rg = d.get("range")
         cells = [(dv["label"], "l", True, t["text"]), (dp_fmt(spec, dv["point"]), "r", True, t["title"]),
-                 (dv["basis"], "l", False, t["muted"]), (range_fmt(rg["low"], rg["high"], d.get("unit")) if rg else "—", "r", False, t["text"])]
+                 (dv["basis"], "l", False, t["muted"]), ((range_fmt(rg["low"], rg["high"], d.get("unit"), d.get("decimals")) + ("*" if rg.get("kind") == "assumption" else "")) if rg else "—", "r", False, t["text"])]
         cx = x
         for (txt, al, bold, col), (name, f) in zip(cells, cols):
             px = pad if name == "Basis" else 0
@@ -4379,21 +5188,25 @@ def model_body(c, spec, body, box):
         by = ry + (rh - bh) / 2
         xb = to_x(base)
         for v, col in ((lo, low_c), (hi, high_c)):
-            if abs(v - base) > 1e-12:
+            if abs(to_x(v) - xb) > 0.01:  # no sliver for a driver already at that end
                 c.rect(min(xb, to_x(v)), by, abs(to_x(v) - xb), bh, fill=col)
         left, right = sorted((lo, hi))
-        # the ends are estimates too: one decimal (of the shown scale, so 9.7% not 10%), whole numbers past 100
-        vf = ("0.0%" if unit == "%" else "0.0") if abs(base * (100 if unit == "%" else 1)) < 100 else ("0%" if unit == "%" else "0")
         left_s, right_s = fmt(left, unit, vf), fmt(right, unit, vf)
-        c.text(to_x(left) - lab_w, ry, lab_w - 0.06, rh, left_s, size=S["label"], color=t["text"], align="r", anchor="m")
-        c.text(to_x(right) + 0.06, ry, lab_w - 0.06, rh, right_s, size=S["label"], color=t["text"], anchor="m")
+        for s_, x0_, side_ in ((left_s, to_x(left) - 0.06, -1), (right_s, to_x(right) + 0.06, 1)):
+            lw_ = measure.width_pt(s_, t["font_body"], end_size) / 72 + 0.04
+            if limit is not None and -0.05 < (to_x(limit) - x0_) * side_ < lw_ + 0.05:  # the limit line would run through it
+                past = to_x(limit) + side_ * 0.08
+                if tx2 <= past + side_ * lw_ <= tx2 + tw2:
+                    x0_ = past
+            taken.append((min(x0_, x0_ + side_ * lw_), max(x0_, x0_ + side_ * lw_), ry + rh / 2 - 0.11, ry + rh / 2 + 0.11))
+            c.text(x0_ - (lab_w if side_ < 0 else 0), ry, lab_w, rh, s_, size=end_size, color=t["text"], align="r" if side_ < 0 else "l", anchor="m")
     # result row
     ry = y + head_h + n * rh
     c.line(x, ry, x + w, ry, color=t["title"], weight=1.5)
     c.text(x, ry + 0.08, tw * cols[0][1] - 0.08, res_h - 0.16, body["result"]["label"], size=S["body"], bold=True,
            color=t["title"], anchor="m")
     c.text(x + tw * cols[0][1], ry + 0.08, tw * cols[1][1] - 0.08, res_h - 0.16, dp_fmt(spec, body["result"]["point"]),
-           size=22, bold=True, font=t["font_title"], color=t["highlight"], align="r", anchor="m")
+           size=_fit_width([dp_fmt(spec, body["result"]["point"])], tw * cols[1][1] - 0.16, t["font_title"], 22, min_size=12, bold=True), bold=True, font=t["font_title"], color=t["highlight"], align="r", anchor="m")
     if body["result"].get("formula"):
         fx = x + tw * (cols[0][1] + cols[1][1]) + pad
         c.text(fx, ry + 0.08, tw * (cols[2][1] + cols[3][1]) - 0.08, res_h - 0.16, "= " + body["result"]["formula"],
@@ -4401,12 +5214,30 @@ def model_body(c, spec, body, box):
     if ends and base is not None:
         xb = to_x(base)
         c.line(xb, y + head_h + 0.04, xb, ry, color=t["title"], weight=1, dash=True)
-        c.text(xb - 1.2, ry + 0.06, 2.4, 0.3, f"Base {fmt(base, unit)}", size=S["label"], bold=True, color=t["title"], align="c")
+        c.text(xb - 1.2, ry + 0.06, 2.4, 0.3, f"Base {dp_fmt(spec, body['result']['point'])}", size=S["label"], bold=True, color=t["title"], align="c")
+        leg = 0.0
+        if limit is not None:
+            xt = to_x(limit)
+            txt = f"{th['label']} {dp_fmt(spec, th['point'])}"
+            half = measure.width_pt(txt, t["font_body"], S["label"], True) / 144 + 0.08
+            half_b = measure.width_pt(f"Base {dp_fmt(spec, body['result']['point'])}", t["font_body"], S["label"], True) / 144 + 0.08
+            cuts = sorted((a_, b_) for l_, r_, a_, b_ in taken if l_ - 0.04 < xt < r_ + 0.04)
+            for a_, b_ in zip([y + head_h + 0.04] + [b_ for _, b_ in cuts], [a_ for a_, _ in cuts] + [ry]):
+                if b_ - a_ > 0.02:
+                    c.line(xt, a_, xt, b_, color=t["white"], weight=5)  # a white edge, so it reads across dark bars
+                    c.line(xt, a_, xt, b_, color=t["title"], weight=2)
+            lcx = min(max(xt, tx2 + half), tx2 + tw2 - half)  # the label stays on the chart side
+            near = abs(lcx - xb) < half + half_b
+            leg = 0.26 if near else 0.0
+            c.text(lcx - half, ry + (0.32 if near else 0.06), 2 * half, 0.3, txt, size=S["label"], bold=True, color=t["title"], align="c")
+        ry += leg
         lx = tx2 + tw2 - 2.9
         c.rect(lx, ry + 0.46, 0.16, 0.16, fill=low_c)
         c.text(lx + 0.22, ry + 0.4, 1.2, 0.28, "driver at low", size=S["small"], color=t["muted"], anchor="m")
         c.rect(lx + 1.45, ry + 0.46, 0.16, 0.16, fill=high_c)
         c.text(lx + 1.67, ry + 0.4, 1.2, 0.28, "driver at high", size=S["small"], color=t["muted"], anchor="m")
+    if note:
+        c.text(x, y + head_h + n * rh + res_h + 0.06, w, note_h - 0.04, note, size=S["label"], color=t["muted"], line_spacing=1.05)
 
 
 # ---------------------------------------------------------------- entry

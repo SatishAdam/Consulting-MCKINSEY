@@ -3,7 +3,7 @@
 Usage: python check.py <spec.json> [--schema docs/spec/storyline.schema.json]
 Exit code 1 if any rule fails. Warnings do not fail.
 """
-import argparse, json, re, sys, pathlib
+import argparse, json, math, re, sys, pathlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument("spec")
@@ -72,6 +72,101 @@ def collect_data_refs(o):
 SKIP_KEYS = {"id", "kind", "chart_type", "style", "status", "role", "archetype", "message_type", "variant",
              "data_ref", "data_refs", "section_id", "backup_of", "parent_id", "sort", "value_format", "table_type",
              "focus_quadrant", "rationale", "data_requirements", "sticker", "shape", "prefix", "rating", "x", "y", "size"}
+
+
+def growth_and_forecast(ch, s, body, lm, sid):
+    """body.growth: the rate follows from the chart's own values. body.forecast_from: actual and forecast stay apart."""
+    ct, cats, many = ch.get("chart_type"), ch["categories"], len(ch["series"]) > 1
+    ff = ch.get("forecast_from")
+    if ff is not None:
+        if ct not in ("column", "stacked_column", "stacked_100", "line"):
+            out("schema+", "fail", f"forecast_from is not drawn on a {ct} chart; use column, stacked_column, stacked_100 or line", sid)
+        elif ff not in cats[1:]:
+            out("schema+", "fail", f"forecast_from '{ff}' must be a category after the first one: the chart needs at least one actual period", sid)
+        elif ct == "line" and ch.get("benchmark"):
+            out("schema+", "fail", "a line chart draws either forecast_from or a benchmark line; give the benchmark as its own series", sid)
+    elif ct in ("column", "stacked_column", "stacked_100", "line") and len(cats) > 2:
+        ahead = [bool(re.search(r"(?:\d\s?[EFP]|\b(?:forecast|projected|projection|estimate))$", str(c_).strip(), re.I)) for c_ in cats]
+        if any(ahead) and not ahead[0] and ahead == sorted(ahead):
+            out("A-06", "warn", f"'{cats[ahead.index(True)]}' reads like a forecast; set forecast_from so actual and forecast look different", sid)
+    gr = ch.get("growth") or []
+    if not gr:
+        return
+    arrows = [g for g in gr if not g.get("series")]
+    if not (ct == "line" or ct == "stacked_column" and many or ct == "column" and not many):
+        out("schema+", "fail", "growth needs a single-series column, a stacked_column or a line chart", sid)
+        return
+    for key in ("benchmark", "marks", "outline", "gap", "focus"):
+        if ch.get(key) and (ct != "line" or key == "benchmark"):
+            out("schema+", "fail", f"growth and {key} need the same room on the chart; keep one", sid)
+    names = [x["name"] for x in ch["series"]]
+    vals = {x["name"]: [(dps.get(p.get("data_ref")) or {}).get("value") for p in x["points"]] for x in ch["series"]}
+    if any(len(v) != len(cats) for v in vals.values()):
+        return  # reported above
+    if ct == "line" and many and arrows:
+        out("schema+", "fail", "growth on a line chart with several lines needs 'series': the rate stands beside its line", sid)
+        return
+    if ct == "column" and len(arrows) < len(gr):
+        out("schema+", "fail", "growth on a single-series column chart takes no 'series'", sid)
+    beside = [g for g in gr if g.get("series") or ct == "line"]
+    if len({(g["from"], g["to"], g.get("basis", "annual")) for g in beside}) > 1:
+        out("schema+", "fail", "the growth rates beside the layers or lines share one header, so they need the same from, to and basis", sid)
+    if len({g.get("series") for g in beside}) < len(beside):
+        out("schema+", "fail", "one growth rate per layer or line", sid)
+    spans = []
+    for g in gr:
+        where, nm = f"growth {g['from']} to {g['to']}", g.get("series")
+        if nm and nm not in names:
+            out("schema+", "fail", f"{where}: '{nm}' is not a series of the chart", sid)
+            continue
+        if g["from"] not in cats or g["to"] not in cats or cats.index(g["from"]) >= cats.index(g["to"]):
+            out("schema+", "fail", f"{where}: both must be categories, 'from' before 'to'", sid)
+            continue
+        i, j = cats.index(g["from"]), cats.index(g["to"])
+        if not nm and ct != "line":
+            spans.append((i, j))
+        if any(pn.get("delta") == g["point"] for pn in (body or {}).get("panels", [])):
+            out("B-05", "fail", "the panel's delta repeats the growth drawn on the chart; drop the delta", sid)
+        n = None
+        if g.get("basis", "annual") == "annual":
+            ya, yb = (re.search(r"(?:19|20)\d\d", str(g[k])) for k in ("from", "to"))
+            n = int(yb.group(0)) - int(ya.group(0)) if ya and yb else 0
+            if n < 2:
+                out("D5", "fail", f"{where}: growth a year needs two categories with years at least 2 apart; use basis 'total' for the whole change", sid)
+                continue
+        d = dps.get(g["point"].get("data_ref"))
+        if not d:
+            continue
+        rows = [vals[nm]] if nm else list(vals.values())
+        a, b = ([r[k] for r in rows] for k in (i, j))
+        if None in a or None in b:
+            continue
+        a, b = sum(a), sum(b)
+        if d.get("unit") != "%":
+            out("D5", "fail", f"{where}: the rate is a data point in % (0.17 = 17%), not {d.get('unit')}", sid)
+        elif a <= 0 or b <= 0:
+            out("D5", "fail", f"{where}: no growth rate from or to a value of zero or less; show the change instead", sid)
+        else:
+            want = (b / a) ** (1 / n) - 1 if n else b / a - 1
+            if abs(want - d["value"]) > 0.005:
+                out("D5", "fail", f"{where}: the chart's values give {want * 100:.1f}%{' a year' if n else ''}, {d['id']} says {d['value'] * 100:.1f}%", sid)
+    spans.sort()
+    if len(spans) > 2 or any(b_[0] < a_[1] for a_, b_ in zip(spans, spans[1:])):
+        out("schema+", "fail", "at most two growth arrows, one after the other (before and after a change)", sid)
+    hl = ch.get("highlight") or []
+    on = [g for g in gr if g.get("highlight")]
+    said = {n_.get("data_ref") for n_ in lm.get("numbers") or []} - {None}
+    if any(g.get("series") or ct == "line" for g in on):
+        out("A-02", "fail", "a rate beside a layer or line takes its colour; highlight the series instead", sid)
+    elif on:
+        if len(on) > 1 or hl:
+            out("A-02", "fail", "one accent: highlight one growth arrow and no bar or layer, or the bar and no arrow", sid)
+        if any(g["point"].get("data_ref") and g["point"]["data_ref"] not in said for g in on):
+            out("A-02", "fail", "a highlighted growth arrow must carry a number of the title (lead_message.numbers)", sid)
+    elif not hl and arrows and ct != "line" and said & {g["point"].get("data_ref") for g in arrows}:
+        out("A-02", "warn", "the title's number is on a growth arrow; set highlight: true on that arrow", sid)
+    if arrows and ct == "column" and hl and cats[-1] not in hl:
+        out("A-02", "fail", "with a growth arrow only the last bar can be highlighted: the arrow needs the room above the others", sid)
 
 
 def slide_chars(slide):
@@ -300,19 +395,60 @@ _fixed = [x for x in _imp if x]
 if len(_fixed) >= 4 and len(set(_fixed)) == 1:
     out("A-12", "warn", f"all {len(_fixed)} implication boxes are fixed to '{_fixed[0]}'; leave implication_style out so the renderer varies them")
 # A-13: no slide type dominates a long deck (reference decks: one type is at most 24% of pages at the median)
+_STATE_A = re.compile(r"\b(?:base|today|now|current|before|stated|claimed)\b", re.I)
+_STATE_B = re.compile(r"\b(?:stress|downside|after|target|corrected|actual|plan)\b", re.I)
 _typed = [s.get("archetype") for s in spec["slides"] if s["role"] in ("content", "backup") and s.get("archetype")]
 if len(_typed) >= 15:
     from collections import Counter as _C
     for a_, n in _C(_typed).most_common(1):
         if n / len(_typed) > 0.30:
             out("A-13", "warn", f"'{a_}' is {n} of {len(_typed)} slides; use the routing table to find a better fit for some (scatter, heatmap, framework, columns)")
-    tables = sum(1 for a_ in _typed if a_ in ("comparison-table", "definition-table", "data-table", "harvey-ball-table"))
+# tables: 11% of pages in the reference decks, about a third in ours before this check
+_tables = [s["id"] for s in spec["slides"] if s["role"] in ("content", "backup") and s.get("archetype") in
+           ("comparison-table", "definition-table", "data-table", "harvey-ball-table")]
+if len(_typed) >= 10 and len(_tables) / len(_typed) > 0.25:
+    out("A-13", "warn", f"{len(_tables)} of {len(_typed)} slides are tables ({', '.join(map(str, _tables))}); a quarter at most. Redraw the ones whose "
+        "title rests on numbers (archetypes.md, 'Before you pick a table')")
+for s in spec["slides"]:  # a table of numbers that a chart would show
+    b_ = s.get("body") or {}
+    if s["role"] not in ("content", "backup") or b_.get("kind") != "table" or len(b_.get("rows", [])) < 2:
+        continue
+    cols_ = [c if isinstance(c, str) else c.get("header") or c.get("label") or "" for c in b_.get("columns", [])]
+    grid = [[dps.get(((c.get("point") or {}) if isinstance(c, dict) else {}).get("data_ref")) for c in r["cells"]] for r in b_["rows"] if not r.get("benchmark")]
+    if len(cols_) >= 4 and sum(bool(re.fullmatch(r"(?:FY)?(?:19|20)\d\d[EF]?", c.strip())) for c in cols_) >= 3:
+        out("A-13", "warn", "a table with years across: if the title is about one row, chart that row (column or line) and keep the rest in the sidebar "
+            "or the source workbook", s["id"])
+        continue
+    for j, k in ((j, k) for j in range(len(cols_)) for k in range(len(cols_)) if j != k and _STATE_A.search(cols_[j]) and _STATE_B.search(cols_[k])):
+        same = [(r[j], r[k]) for r in grid if len(r) > max(j, k) and r[j] and r[k]]
+        if len(same) >= 3 and len({p.get("unit") for pair in same for p in pair}) == 1:  # one measure, two states
+            out("A-13", "warn", f"'{cols_[j]}' and '{cols_[k]}' are one measure in two states for {len(same)} rows: a dumbbell shows the gap", s["id"])
+            break
+_AMOUNT = re.compile(r"(\$?)(\d[\d,]*(?:\.\d+)?)\s?(%|x|K|M|B|pp)?(?![\w])")
+# calculation strips: one under every second chart reads as a template; most estimates need one line
+_strips = [s["id"] for s in spec["slides"] if s["role"] in ("content", "backup") and s.get("basis")]
+if len(_typed) >= 8 and len(_strips) > max(2, 0.2 * len(_typed)):
+    out("A-13", "warn", f"{len(_strips)} of {len(_typed)} slides carry a calculation strip ({', '.join(map(str, _strips))}); a fifth at most. Keep it where the "
+        "title's number is built on the slide and show the other estimates with a 'basis_line'")
+for s in spec["slides"]:
+    if s.get("basis") and s.get("basis_line"):
+        out("B-05", "fail", "basis strip and basis_line on one slide; keep one", s["id"])
+    b_ = s.get("body") or {}
+    if s.get("basis") and b_.get("chart_type") == "waterfall":
+        drawn = set(collect_data_refs(b_))
+        terms = {t["point"].get("data_ref") for t in s["basis"]["terms"]}
+        if len(terms - drawn) <= 1:
+            out("B-05", "warn", "the calculation strip repeats the steps of the waterfall above it; drop the strip", s["id"])
+    if s.get("basis_line") and b_.get("chart_type") == "waterfall":
+        bars_ = [abs(dps[p_["data_ref"]]["value"]) for p_ in b_["series"][0]["points"] if p_.get("data_ref") in dps]
+        said = [(float(m.group(2).replace(",", "")), len(m.group(2).partition(".")[2])) for m in _AMOUNT.finditer(s["basis_line"]) if m.group(1)]
+        again = [v for v, dec_ in said if any(abs(round(x, dec_) - v) < 1e-6 or abs(x - v) <= 0.5 * 10 ** -dec_ for x in bars_)]
+        if len(again) >= 4 and len(again) >= 0.6 * len(said):
+            out("B-05", "warn", "basis_line adds up the waterfall's own bars again; say only how a single bar was estimated, or leave it out", s["id"])
 # statement pages: 1% of reference pages, mostly keynotes and vision decks
 if _typed.count("statement") and (spec.get("meta") or {}).get("deck_type", "client_diagnostic") != "research_report" and spec["mode"] == "deck_deep":
     out("A-13", "warn", "statement page in an analytical deck; reference decks use them in keynotes and vision documents (1% of pages). "
         "Keep the point in an action title instead")
-    if tables / len(_typed) > 0.40:
-        out("A-13", "warn", f"{tables} of {len(_typed)} slides are tables; turn the ones with numbers into charts or a heatmap")
 
 # 2. B-04: exec summary <-> content slides
 es = spec["storyline"]["exec_summary"]
@@ -331,6 +467,17 @@ for s in content:
         out("B-04", "fail", f"content slide is listed under {len(c)} exec items (want exactly 1)", s["id"])
 if spec["mode"] == "single_slide" and len(content) != 1:
     out("mode", "fail", f"single_slide mode needs exactly 1 content slide, has {len(content)}")
+
+def _in_line(number, line):
+    """Is the title's number written in the basis_line ('$3M' is met by '−$3.0M' or '$2.99M', not by '3.0%')?"""
+    t_ = _AMOUNT.search(number)
+    if not t_ or not line:
+        return False
+    v = t_.group(2).replace(",", "")
+    dec = len(v.split(".")[1]) if "." in v else 0
+    return any(m.group(1) == t_.group(1) and (m.group(3) or "") == (t_.group(3) or "")
+               and abs(float(m.group(2).replace(",", "")) - float(v)) <= 0.5 * 10 ** -dec + 1e-9 for m in _AMOUNT.finditer(line))
+
 
 for s in spec["slides"]:
     sid = s["id"]
@@ -354,8 +501,8 @@ for s in spec["slides"]:
         ref = n.get("data_ref")
         if s["status"] in ("filled", "qa_passed") and not ref:
             out("A-01", "fail", f"title number '{n['text']}' has no data_ref", sid)
-        elif ref and not any(p.get("data_ref") == ref for p in pts):
-            out("A-01", "fail", f"title number '{n['text']}' ({ref}) is not shown in the body, sidebar or basis strip", sid)
+        elif ref and not any(p.get("data_ref") == ref for p in pts) and not _in_line(n["text"], s.get("basis_line")):
+            out("A-01", "fail", f"title number '{n['text']}' ({ref}) is not shown in the body, sidebar, basis_line or basis strip", sid)
     # A-02 highlights
     if body and body.get("kind") == "chart":
         hl_t = set(lm.get("highlights", [])); hl_c = set(body.get("highlight", []))
@@ -367,6 +514,54 @@ for s in spec["slides"]:
         for ser in body["series"]:
             if len(ser["points"]) != len(body["categories"]):
                 out("schema+", "fail", f"series '{ser['name']}' has {len(ser['points'])} points for {len(body['categories'])} categories", sid)
+        if body.get("chart_type") not in ("line", "scatter") and len(body["categories"]) > 2 and len(hl_c & set(body["categories"])) > len(body["categories"]) / 2:
+            out("A-02", "warn", f"{len(hl_c)} of {len(body['categories'])} bars are highlighted; when most of a chart has the accent, nothing stands out", sid)
+        if not hl_c and any(r_.get("highlight") for r_ in ((s.get("layout") or {}).get("sidebar") or {}).get("rows") or []):
+            out("A-02", "warn", "a sidebar row has the accent and the chart has none; highlight the bar the title concludes about "
+                "(a waterfall's last total can be highlighted), or drop the row's highlight", sid)
+    if body and body.get("kind") == "panels":
+        hl_t = set(lm.get("highlights") or [])
+        for pn in body.get("panels", []):
+            pb = pn.get("body") or {}
+            extra = set(pb.get("highlight") or []) - hl_t if pb.get("kind") == "chart" else set()
+            if extra:
+                out("A-02", "fail", f"panel '{pn.get('header', '')[:40]}' highlights {sorted(extra)}, which lead_message.highlights does not name; "
+                    "highlight only what the title concludes about, or nothing", sid)
+    for ch_ in ([body] if body and body.get("kind") == "chart" else [pn.get("body") or {} for pn in (body or {}).get("panels", [])]):
+        if ch_.get("kind") == "chart":
+            hl_ = [i_ for i_, cn_ in enumerate(ch_["categories"]) if cn_ in (ch_.get("highlight") or [])]
+            one_ = ch_.get("chart_type") in ("column", "waterfall") and len(ch_["series"]) == 1
+            if ch_.get("focus"):
+                if not one_ or not hl_ or hl_[-1] - hl_[0] != len(hl_) - 1 or ch_.get("marks") or ch_.get("outline"):
+                    out("A-02", "fail", "focus needs a single-series column or waterfall chart with adjacent highlighted bars, and no marks or outline", sid)
+                if ch_["focus"].get("link") and (ch_ is not body or (s.get("layout") or {}).get("variant") != "takeaway_sidebar"):
+                    out("A-02", "fail", "focus.link joins the slide's chart to its takeaway sidebar; there is none here (use focus.note)", sid)
+            if ch_.get("gap") and (ch_.get("chart_type") != "column" or not one_ or len(ch_["categories"]) != 2 or hl_):
+                out("A-02", "fail", "gap needs a single-series column chart with two categories and no highlight: the gap carries the accent", sid)
+            elif ch_.get("gap") and any(pn.get("delta") == ch_["gap"] for pn in (body or {}).get("panels", [])):
+                out("B-05", "fail", "the panel's delta repeats the gap drawn on the chart; drop the delta", sid)
+            if one_ and len(ch_["categories"]) == 2 and hl_ == [0]:
+                out("A-02", "warn", "the left of two bars is highlighted: if the title is about the difference, use gap; otherwise put what it is compared with on the left", sid)
+        if ch_.get("kind") == "chart":
+            growth_and_forecast(ch_, s, body, lm, sid)
+        if str(ch_.get("chart_type")).startswith("stacked") and len(ch_["series"]) > 1:
+            lay_ = {x_["name"]: {p_.get("data_ref") for p_ in x_["points"]} for x_ in ch_["series"]}
+            on_ = [nm_ for nm_ in lay_ if nm_ in (ch_.get("highlight") or [])]
+            said_ = {n_.get("data_ref") for n_ in lm.get("numbers") or []} - {None}
+            other_ = [nm_ for nm_ in lay_ if nm_ not in on_ and said_ & lay_[nm_]]
+            if on_ and other_ and not any(said_ & lay_[nm_] for nm_ in on_):
+                out("A-02", "warn", f"the accent is on layer '{on_[0]}' but the title's number is in '{other_[0]}'; highlight the layer the title "
+                    "concludes about, or leave highlight out (the layers then run from navy to light gray)", sid)
+        cmp_ = set(ch_.get("compare") or []) if ch_.get("kind") == "chart" else set()
+        if not cmp_:
+            continue
+        unknown = cmp_ - set(ch_["categories"]) - {x_["name"] for x_ in ch_["series"]}
+        if unknown:
+            out("A-02", "fail", f"compare {sorted(unknown)} is not a category or series of the chart", sid)
+        if cmp_ & set(ch_.get("highlight") or []):
+            out("A-02", "fail", f"{sorted(cmp_ & set(ch_['highlight']))} is both highlight and compare; the conclusion is highlight, what it is held against is compare", sid)
+        if ch_.get("chart_type") == "waterfall":
+            out("A-02", "warn", "compare is not drawn on a waterfall; its totals already take the primary colour", sid)
     # ghost slides may carry a skeleton body, but every value must still be a placeholder
     if s.get("status") == "ghost" and body and collect_data_refs(body):
         out("status", "fail", "ghost slide body has data_refs; a ghost shows placeholders only (use drafted)", sid)
@@ -500,10 +695,12 @@ def _shown_values():
             if isinstance(v, (int, float)):
                 for x in (v, v * 100 if d.get("unit") == "%" else v, abs(v), abs(v) * 100 if d.get("unit") == "%" else abs(v)):
                     vals.add(round(x, 1)); vals.add(round(x)); vals.add(round(x, 2))
+                    for n_ in (0, 1, 2):  # and half up, as the slide shows it: 2.5 reads 3
+                        vals.add(math.floor(float(f"{x * 10 ** n_:.12g}") + 0.5) / 10 ** n_)
     return vals
 _vals = _shown_values()
 _NUM = re.compile(r"(?<![\w.])[$~]?(\d[\d,]*\.?\d*)\s?(%|x|pp|M|B|K)?")
-TEXT_KEYS = {"text", "caption", "so_what", "unit_line", "header", "detail", "bullets", "note", "relation", "drivers",
+TEXT_KEYS = {"text", "basis_line", "caption", "so_what", "unit_line", "header", "detail", "bullets", "note", "relation", "drivers",
              "footer", "support", "situation", "approach", "sub", "label"}
 def _texts(o, key=None):
     if isinstance(o, str):
@@ -534,9 +731,9 @@ for s in content:
                 out("D5", "warn", f"number '{m.group(0).strip()}' in text has no data point; add one (or remove the number): \"{txt[:50]}\"", s["id"])
 # B-08: estimates show how they were built. calc must recompute the value; estimates need assumptions
 import ast, operator
-_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.Pow: operator.pow}
 def _eval(expr):
-    e = expr.replace("−", "-").replace("×", "*").replace("÷", "/")
+    e = expr.replace("−", "-").replace("×", "*").replace("÷", "/").replace("^", "**")
     ids = sorted(dps, key=len, reverse=True)
     env = {}
     for k, i in enumerate(ids):
@@ -549,7 +746,7 @@ def _eval(expr):
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub): return -ev(n.operand)
         if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)): return n.value
         if isinstance(n, ast.Name) and n.id in env: return env[n.id]
-        raise ValueError(f"unknown term '{ast.unparse(n)}' (data point ids and + - * / only; spaces around '-')")
+        raise ValueError(f"unknown term '{ast.unparse(n)}' (data point ids and + - * / ^ only; spaces around '-')")
     return ev(ast.parse(e, mode="eval"))
 for d in dps.values():
     if d.get("calc"):
@@ -587,11 +784,19 @@ for s in content:
     shown = set(collect_data_refs({k: s.get(k) for k in ("body", "layout", "lead_message", "callout")}))
     est = {r for r in shown if (dps.get(r) or {}).get("estimate")}
     covered = _basis_refs(s)
+    b_ = s.get("body") or {}
+    if b_.get("chart_type") == "waterfall":  # the bars show how the last one adds up
+        covered |= {p_.get("data_ref") for p_ in b_["series"][0]["points"][-1:]} & est
+    if s.get("basis_line"):
+        if re.search(r"\d", s["basis_line"]) and re.search(r"[×÷+−=*/]|% of\b|\btimes\b|\bless\b|\bplus\b", s["basis_line"]):
+            covered |= est  # one line for the estimates of the slide
+        else:
+            out("B-08", "fail", "basis_line shows no calculation; write the inputs and how they combine", s["id"])
     # the basis also covers sibling estimates built from the same inputs (e.g. every bar of one projection)
     blocks = covered | {i for r in covered for i in (dps.get(r) or {}).get("derived_from", [])}
     missing = {r for r in est - covered if not (set(dps[r].get("derived_from", [])) <= blocks)}
     if missing:
-        out("B-08", "fail", f"estimate(s) {', '.join(sorted(missing))} shown without their basis; add slide.basis (number cards), an equation body, or a row 'basis', or move the derivation to its own slide (B-03)", s["id"])
+        out("B-08", "fail", f"estimate(s) {', '.join(sorted(missing))} shown without their basis; add a 'basis_line' (one small line), slide.basis (number cards, when the title's number is built here), an equation body, or a row 'basis', or move the derivation to its own slide (B-03)", s["id"])
     # B-05: a plain sum, difference or remainder of body numbers is the same information again
     body_refs = set(collect_data_refs(s.get("body") or {}))
     for where, obj in (("sidebar", (s.get("layout") or {}).get("sidebar") or {}), ("callout", s.get("callout") or {})):
@@ -673,6 +878,32 @@ for s in spec["slides"]:
         out("B-13", "fail", "equation slide shows one operation (two inputs and a result); show the drivers behind the inputs (3+ inputs, an intermediate '=' is fine), or put the cards in a basis strip on the chart slide that uses the number", s["id"])
     elif ops and all(o in ("+", "−", "=") for o in ops):
         out("B-13", "fail", "equation slide only adds and subtracts; a sum or bridge reads better as a waterfall-bridge, or as a basis strip on the chart slide", s["id"])
+# B-13: a title that compares the result with a limit, a test or another number needs a chart, not number cards
+_COMPARES = re.compile(r"\b(?:(?:more|less|fewer) than(?! (?:doubl|tripl|halv))|beyond|exceeds?|short of|at least|as long as|only (?:if|while)|"
+                       r"(?:above|below|under|within|inside)(?= (?:about |a |an |the |its |half|one |\$|\d|[\w.]+'s ))|(?:-\w+|the) test(?! year)|"
+                       r"(?:the|its|\$[\d.]+[MBK]?) (?:limit|cap|floor|ceiling|threshold|target)|break[- ]?even)\b", re.I)
+for s in content:
+    if s.get("status") != "ghost" and (s.get("body") or {}).get("kind") == "equation":
+        m_ = _COMPARES.search((s.get("lead_message") or {}).get("text", ""))
+        if m_:
+            out("B-13", "warn", f"the title compares the result ('{m_.group(0)}') but the cards only show how it is built; chart the result against "
+                "what it is compared with (bars, or the result across the key input with a benchmark line) and put the cards in a basis strip", s["id"])
+# B-13: a table that lists formulas is a worksheet, not a slide
+_FORMULA = re.compile(r"(?<=[\w%)])\s*[×÷]\s*(?=[\w$(])|(?<=[\w%)])\s[+−*/]\s(?=[\w$(])")
+for s in spec["slides"]:
+    b = s.get("body") or {}
+    if s.get("role") not in ("content", "backup") or s.get("status") == "ghost" or b.get("kind") != "table":
+        continue
+    n_ = 0
+    for k in range(max((len(r.get("cells", [])) for r in b.get("rows", [])), default=0)):
+        col_ = [(r["cells"][k] or {}).get("text") or "" for r in b["rows"] if k < len(r.get("cells", []))]
+        fx_ = [t_ for t_ in col_ if _FORMULA.search(t_) and len(re.findall(r"\d[\d.,]*", t_)) >= 2]
+        if sum(1 for t_ in fx_ if re.search("[×÷]", t_)) >= 2:  # one column of formulas, not a comparison table with a stray "a + b"
+            n_ = max(n_, len(fx_))
+    if n_ >= 3 and n_ >= len(b["rows"]) / 2:
+        out("B-13", "warn", f"{n_} of {len(b['rows'])} table rows are formulas; the source workbook already holds the live calculations, so drop the "
+            "table and show the estimate the decision rests on as an estimate-model slide"
+            + (" (compile mode: only with ranges the source gives; otherwise keep the table)" if spec.get("compile") else ""), s["id"])
 # B-13: one calculation-bridge in the storyline; more estimates go to the appendix (a backup equation or model)
 _eq_story = [s["id"] for s in content if s.get("status") != "ghost" and (s.get("body") or {}).get("kind") == "equation"]
 if len(_eq_story) > 1:
@@ -688,6 +919,17 @@ def _inputs_of(did, seen=None):
         seen.add(i)
         _inputs_of(i, seen)
     return seen
+def _sourced_end(i, v):
+    """True if v is the driver's own value, another data point in the same unit, or a number in a source excerpt."""
+    d = dps[i]
+    close = lambda a: isinstance(a, (int, float)) and abs(a - v) <= 1e-6 + abs(v) * 0.005
+    if close(d["value"]) or v == 0:
+        return True
+    if any(close(p.get("value")) for p in dps.values() if p.get("unit") == d.get("unit") and not p.get("estimate")):
+        return True
+    shown_ = v * 100 if d.get("unit") == "%" else v
+    return any(abs(float(n_.replace(",", "")) - shown_) <= 1e-6 + abs(shown_) * 0.005
+               for p in dps.values() for n_ in re.findall(r"\d[\d,]*(?:\.\d+)?", str(p.get("excerpt") or "")))
 _modelled = set()
 for s in spec["slides"]:
     b = s.get("body") or {}
@@ -713,7 +955,29 @@ for s in spec["slides"]:
             if not rg["low"] <= v <= rg["high"]:
                 out("B-13", "fail", f"driver {i}: value {v} is outside its range {rg['low']}–{rg['high']}", s["id"])
             if not rg.get("basis"):
-                out("B-13", "warn", f"driver {i}: range has no basis; say why low and high are plausible", s["id"])
+                out("B-13", "fail", f"driver {i}: range has no basis; say where low and high come from", s["id"])
+            if rg.get("kind") not in ("evidence", "assumption"):
+                out("B-13", "fail", f"driver {i}: range.kind missing; 'evidence' if the sources give both ends, 'assumption' if we set one "
+                    "(the slide then says so), or drop the range", s["id"])
+            elif rg["kind"] == "assumption" and spec.get("compile"):
+                out("B-13", "fail", f"driver {i}: compile mode uses only the source's ranges; drop this one", s["id"])
+            elif rg["kind"] == "evidence":
+                for end in ("low", "high"):
+                    if not _sourced_end(i, rg[end]):
+                        out("B-13", "warn", f"driver {i}: {end} {rg[end]} is called evidence but matches no sourced number in the spec; "
+                            "cite it as a data point, or set kind: assumption", s["id"])
+            said = " ".join(str(dps[i].get(k) or "") for k in ("label", "excerpt", "definition")) + " " + str(dv.get("basis") or "")
+            if rg["high"] > v and re.search(r"\b(ceiling|maximum|at most|up to|no more than)\b", said, re.I):
+                out("B-13", "warn", f"driver {i}: the source calls {v} an upper bound, but the range goes up to {rg['high']}; end it at {v}", s["id"])
+            if rg["low"] < v and re.search(r"\b(minimum|at least|no less than)\b", said, re.I):
+                out("B-13", "warn", f"driver {i}: the source calls {v} a lower bound, but the range goes down to {rg['low']}; start it at {v}", s["id"])
+    th = b["result"].get("threshold")
+    if th and th["point"].get("data_ref") in dps and r in dps:
+        tu, ru = dps[th["point"]["data_ref"]].get("unit"), dps[r].get("unit")
+        if tu != ru:
+            out("B-13", "fail", f"model threshold is in {tu}, the result in {ru}; the line needs the result's unit", s["id"])
+    elif r and not th and _COMPARES.search((s.get("lead_message") or {}).get("text", "")):
+        out("B-13", "warn", "the title holds the result against a limit or test, but the model draws no line for it; add result.threshold {point, label}", s["id"])
     if ranged < 2:
         out("B-13", "fail", "model shows fewer than two drivers with a range; add range {low, high, basis} to the drivers' data points", s["id"])
 # an estimate built on 3 or more inputs gets its sensitivity in the appendix (decks that have one)

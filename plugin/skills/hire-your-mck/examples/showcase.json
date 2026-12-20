@@ -387,7 +387,10 @@
         "highlight": [
           "Mid-market"
         ],
-        "value_format": "0"
+        "value_format": "0",
+        "compare": [
+          "Total market"
+        ]
       }
     },
     {
